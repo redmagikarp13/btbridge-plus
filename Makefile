@@ -224,3 +224,9 @@ HCI_STAGE2 = build/release/hci-stage2
 hci-stage2: $(HCI_STAGE2)
 $(HCI_STAGE2): tools/hci_stage2.m | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< -framework Foundation -framework IOKit
+
+# Unpaced throughput probe with a stall deadline (see tools/burst.m). Diagnostic only: not part
+# of `all`, `tools` or `test:`, because it deliberately writes faster than real time.
+burst: $(BUILD)/burst
+$(BUILD)/burst: tools/burst.m $(BLUETOOTH) $(CODEC) $(HEADERS) $(LDAC_LIB) | $(BUILD)
+	$(CC) $(OBJCFLAGS) $(INCLUDES) tools/burst.m $(BLUETOOTH) $(CODEC) $(LDAC_LIB) -o $@ $(LDFLAGS) $(FRAMEWORKS)
