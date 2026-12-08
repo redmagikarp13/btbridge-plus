@@ -351,7 +351,13 @@ static xpc_object_t peerArgs(NSUUID *device) {
 // run. No forceDisconnect/connect here - the ACL and our signaling channel must stay up.
 - (L2CAPChannel *)openMediaChannelTo:(NSUUID *)device psm:(uint16_t)psm error:(NSError **)error {
     [self watch:device];
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:kMediaOpenWindowSeconds];
+    // Measurement gate, off by default. The 3.0 s window was a design choice, not a measurement,
+    // and several runs since have died inside it with result 454. BTBRIDGE_MEDIA_OPEN_WINDOW=<s>
+    // lets one binary answer whether a longer window actually wins the race.
+    double window = kMediaOpenWindowSeconds;
+    const char *w = getenv("BTBRIDGE_MEDIA_OPEN_WINDOW");
+    if (w) window = strtod(w, NULL);
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:window];
     int64_t result = 0;
     BOOL answered = NO;
     while (!self.invalidated && deadline.timeIntervalSinceNow > 0) {

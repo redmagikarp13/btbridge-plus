@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -46,8 +47,8 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
     const double stallLimit = 2.0;  // seconds without progress before we call it a stall
 
     double phase = 0, step = 2 * M_PI * 440 / rate;
-    long framesSent = 0, packets = 0, bytes = 0, eagains = 0;
-    double worstStall = 0, t0 = now();
+    long framesSent = 0, packets = 0, bytes = 0, eagains = 0, drainedLate = 0;
+    double worstStall = 0, drainWait = 0, t0 = now();
     while (now() - t0 < seconds && !link.interrupted) {
         double due = (now() - t0 + lead) * rate;
         if (framesSent > (now() - t0 + maxLead) * rate) { // too far behind to catch up: drop the gap
@@ -87,6 +88,21 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
             }
             packets++;
             bytes += n;
+
+            // One media packet per L2CAP SDU: wait for bluetoothd to drain the send queue before
+            // the next write. Two RTP packets in the queue at once get re-cut into a single SDU,
+            // and a sink that expects one packet per SDU loses frame sync (plays, then gives up).
+            // SO_NWRITE (Apple) reports the bytes still sitting in this socket's send buffer.
+            double drainStart = now();
+            for (;;) {
+                int queued = -1;
+                socklen_t qlen = sizeof queued;
+                if (getsockopt(fd, SOL_SOCKET, SO_NWRITE, &queued, &qlen) != 0) break;
+                if (queued <= 0) break;
+                if (now() - drainStart > 0.200) { drainedLate++; break; }
+                usleep(500);
+            }
+            drainWait += now() - drainStart;
         }
         usleep(1000);
     }
@@ -94,7 +110,8 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
     printf("sent %ld packets in %.2f s, %.1f pkt/s, %.0f kbps (EAGAIN %ld, worst stall %.0f ms)%s\n",
            packets, elapsed, packets / elapsed, bytes * 8 / 1000.0 / elapsed, eagains, worstStall * 1000,
            link.interrupted ? " (headphones ended the stream)" : "");
-    printf("real time at this geometry needs ~187.5 pkt/s\n");
+    printf("drained between packets: %.2f s total, %ld times we gave up waiting (200 ms)\n", drainWait, drainedLate);
+    printf("real time at this geometry is ~62.5 pkt/s at MQ (187.5 applies to HQ)\n");
     return !link.interrupted;
 }
 
