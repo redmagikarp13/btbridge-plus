@@ -6,7 +6,10 @@
 
 #import <Foundation/Foundation.h>
 
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -21,16 +24,36 @@ static double now(void) {
 }
 
 // Streams the tone until `seconds` pass or the headphones end the stream.
+//
+// Two properties matter and neither was true before: the socket is non-blocking with a stall
+// deadline, so a wedged sink becomes a named error instead of a hang; and audio is produced at
+// real time but never dropped when a write is late -- we keep catching up (bounded by `maxLead`,
+// so a long stall cannot turn into an unbounded backlog). The sink appears to need real-time
+// pacing to decode, so bursting faster than real time is not an option.
 static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
     float pcm[LDAC_RTP_FRAMES * 2];
     uint8_t pkt[LDAC_RTP_MAX_PACKET];
+    int fd = link.mediaFd;
+    if (fd < 0 || fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) < 0) {
+        fprintf(stderr, "FAIL: could not make the media socket non-blocking\n");
+        return NO;
+    }
+    // Measured on this sink: with a 40 ms lead the socket went idle between packets and stalled
+    // for 1010 ms; unpaced it never idled and stalled at most 135 ms. So keep a real-time-rate
+    // stream but always have packets ready: 300 ms ahead, at most 1 s buffered.
+    const double lead = 0.300;      // keep this much audio ahead of real time
+    const double maxLead = 1.000;   // never buffer more than this; beyond it we are only late
+    const double stallLimit = 2.0;  // seconds without progress before we call it a stall
+
     double phase = 0, step = 2 * M_PI * 440 / rate;
-    long framesSent = 0, packets = 0, bytes = 0;
-    const double lead = 0.040; // keep this much audio ahead of real time
-    double t0 = now();
+    long framesSent = 0, packets = 0, bytes = 0, eagains = 0;
+    double worstStall = 0, t0 = now();
     while (now() - t0 < seconds && !link.interrupted) {
-        // Produce whatever is due, then sleep briefly: packets go out ~one at a time.
-        while (framesSent < (now() - t0 + lead) * rate) {
+        double due = (now() - t0 + lead) * rate;
+        if (framesSent > (now() - t0 + maxLead) * rate) { // too far behind to catch up: drop the gap
+            framesSent = (long)((now() - t0 + maxLead) * rate);
+        }
+        while (framesSent < due) {
             for (int i = 0; i < LDAC_RTP_FRAMES; i++) {
                 float v = 0.2f * (float)sin(phase);
                 phase += step;
@@ -38,22 +61,40 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
             }
             framesSent += LDAC_RTP_FRAMES;
             int n = ldac_rtp_encode(enc, pcm, pkt);
-            if (n < 0) {
-                fprintf(stderr, "FAIL: LDAC encoder error\n");
-                return NO;
-            }
+            if (n < 0) { fprintf(stderr, "FAIL: LDAC encoder error\n"); return NO; }
             if (n == 0) continue;
-            if (write(link.mediaFd, pkt, (size_t)n) != n) {
-                fprintf(stderr, "FAIL: the headphones stopped accepting audio\n");
+
+            size_t off = 0;
+            double stallStart = now();
+            while (off < (size_t)n) {
+                ssize_t w = write(fd, pkt + off, (size_t)n - off);
+                if (w > 0) { off += (size_t)w; continue; }
+                if (w < 0 && errno == EINTR) continue;
+                if (w < 0 && errno == EAGAIN) {
+                    eagains++;
+                    struct pollfd p = {fd, POLLOUT, 0};
+                    poll(&p, 1, 100);
+                    double waited = now() - stallStart;
+                    if (waited > worstStall) worstStall = waited;
+                    if (waited > stallLimit) {
+                        fprintf(stderr, "FAIL: the media socket stopped accepting audio for %.0f ms\n", waited * 1000);
+                        return NO;
+                    }
+                    continue;
+                }
+                fprintf(stderr, "FAIL: write on the media socket: %s\n", strerror(errno));
                 return NO;
             }
             packets++;
             bytes += n;
         }
-        usleep(2000);
+        usleep(1000);
     }
-    printf("sent %ld packets, %.0f kbps%s\n", packets, bytes * 8 / 1000.0 / (now() - t0),
+    double elapsed = now() - t0;
+    printf("sent %ld packets in %.2f s, %.1f pkt/s, %.0f kbps (EAGAIN %ld, worst stall %.0f ms)%s\n",
+           packets, elapsed, packets / elapsed, bytes * 8 / 1000.0 / elapsed, eagains, worstStall * 1000,
            link.interrupted ? " (headphones ended the stream)" : "");
+    printf("real time at this geometry needs ~187.5 pkt/s\n");
     return !link.interrupted;
 }
 

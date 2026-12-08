@@ -35,6 +35,13 @@ bool ldac_rtp_config(int sample_rate, uint8_t out[2]) {
         return false;
     }
     out[1] = LDACBT_CHANNEL_MODE_STEREO;
+    // Measurement gate, off by default. libldac's internal channel constants are STEREO=0x01,
+    // DUAL=0x02, MONO=0x04, and we write that value straight into the A2DP capability octet. If
+    // the A2DP LDAC convention numbers them the other way (0x01 mono, 0x02 stereo), we announce
+    // mono while encoding stereo -- which would explain a sink playing one side only.
+    // BTBRIDGE_LDAC_CHANNEL_OCTET=<n> overrides the octet so the question can be settled on air.
+    const char *octet = getenv("BTBRIDGE_LDAC_CHANNEL_OCTET");
+    if (octet) out[1] = (uint8_t)strtoul(octet, NULL, 0);
     return true;
 }
 
