@@ -165,26 +165,47 @@ static BOOL isBluetoothAddress(NSString *address) {
     if (!_session) return NO;
     _device = [_session lookupAddress:address connected:NULL error:error];
     if (!_device) return NO;
-    _signaling = [_session takeOverAVDTP:_device error:error];
-    if (!_signaling) {
-        // macOS occasionally reclaims the link first; one more attempt usually wins.
-        NSLog(@"btbridge: take-over failed (%@), retrying once", (error && *error) ? (*error).localizedDescription : @"?");
-        usleep(1000 * 1000);
+
+    __weak BridgeEngine *weakSelf = self;
+    // Retry the full take-over + negotiation when the peer refuses the media channel (454/1804):
+    // bluetoothd frequently races PSM 25 in the background on connect, so a fresh ACL/signaling
+    // takeover recovers automatically without forcing the user to click Start repeatedly.
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) usleep(800 * 1000);
         _signaling = [_session takeOverAVDTP:_device error:error];
+        if (!_signaling) {
+            NSLog(@"btbridge: take-over failed (%@)%s",
+                  (error && *error) ? (*error).localizedDescription : @"?",
+                  attempt < 2 ? ", retrying" : "");
+            continue;
+        }
+        _session.channelClosed = ^(uint16_t psm) {
+            if (psm == kPSMAVDTP) [weakSelf lostLink:@"Bluetooth link lost"];
+        };
+        _session.onInvalidated = ^{
+            [weakSelf lostLink:@"bluetoothd restarted"];
+        };
+
+        // Negotiate before anything else can stall: the headphones expect a prompt answer
+        // on a freshly opened signaling channel.
+        _link = [[A2DPLink alloc] initWithDevice:_device signaling:_signaling];
+        NSError *linkErr = nil;
+        if ([_link startLDACAtRate:_rate error:&linkErr]) break;
+
+        NSString *desc = linkErr.localizedDescription ?: @"";
+        BOOL transient = [desc rangeOfString:@"result 454"].location != NSNotFound
+                      || [desc rangeOfString:@"result 1804"].location != NSNotFound;
+        if (!transient || attempt == 2) {
+            if (error) *error = linkErr;
+            return NO;
+        }
+        NSLog(@"btbridge: media channel failed (%@), retrying take-over (%d/2)", desc, attempt + 1);
+        _session.channelClosed = nil;
+        _session.onInvalidated = nil;
+        _link = nil;
+        _signaling = nil;
     }
     if (!_signaling) return NO;
-    __weak BridgeEngine *weakSelf = self;
-    _session.channelClosed = ^(uint16_t psm) {
-        if (psm == kPSMAVDTP) [weakSelf lostLink:@"Bluetooth link lost"];
-    };
-    _session.onInvalidated = ^{
-        [weakSelf lostLink:@"bluetoothd restarted"];
-    };
-
-    // Negotiate before anything else can stall: the headphones expect a prompt answer
-    // on a freshly opened signaling channel.
-    _link = [[A2DPLink alloc] initWithDevice:_device signaling:_signaling];
-    if (![_link startLDACAtRate:_rate error:error]) return NO;
     _encoder = ldac_rtp_create(_rate, _quality, _link.mediaMTU);
     if (!_encoder) {
         if (error) *error = engineError(@"the LDAC encoder couldn't be set up (%d Hz, MTU %u)", _rate, _link.mediaMTU);
@@ -248,15 +269,21 @@ static void atomicMax(_Atomic uint64_t *slot, uint64_t v) {
     }
 }
 
+// Give bluetoothd's PipeMgr up to 2 s before treating a wedged socket as stalled;
+// matches tools/tone.m's stallLimit so a dead stream surfaces instead of hanging silently.
+static const uint64_t kMediaWriteStallUs = 2000000;
+
 // One media packet per L2CAP SDU: wait until bluetoothd drains the socket send buffer
 // before writing again, so back-to-back writes never coalesce in SOCK_STREAM.
-static void drainMediaSocket(int fd, atomic_bool *stop, uint64_t timeoutUs) {
+// Returns 1 when drained, 0 if asked to stop, -1 if stalled past timeoutUs.
+static int drainMediaSocket(int fd, atomic_bool *stop, uint64_t timeoutUs) {
     uint64_t deadline = ticksToUs(mach_absolute_time()) + timeoutUs;
     for (;;) {
         int queued = -1;
         socklen_t qlen = sizeof queued;
-        if (getsockopt(fd, SOL_SOCKET, SO_NWRITE, &queued, &qlen) != 0 || queued <= 0) return;
-        if (atomic_load(stop) || ticksToUs(mach_absolute_time()) >= deadline) return;
+        if (getsockopt(fd, SOL_SOCKET, SO_NWRITE, &queued, &qlen) != 0 || queued <= 0) return 1;
+        if (atomic_load(stop)) return 0;
+        if (ticksToUs(mach_absolute_time()) >= deadline) return -1;
         usleep(500);
     }
 }
@@ -287,13 +314,15 @@ static void *encoderMain(void *arg) {
     _encoderRunning = NO;
 }
 
-// Returns 1 when sent, 0 if asked to stop while waiting, -1 on error.
+// Returns 1 when sent, 0 if asked to stop while waiting, -1 on error or stall.
 - (int)sendPacket:(const uint8_t *)pkt length:(int)n fd:(int)fd {
     size_t off = 0;
+    uint64_t stallDeadline = ticksToUs(mach_absolute_time()) + kMediaWriteStallUs;
     while (off < (size_t)n) {
         ssize_t w = write(fd, pkt + off, (size_t)n - off);
         if (w > 0) {
             off += (size_t)w;
+            stallDeadline = ticksToUs(mach_absolute_time()) + kMediaWriteStallUs;
             continue;
         }
         if (w < 0 && errno == EINTR) continue;
@@ -301,6 +330,7 @@ static void *encoderMain(void *arg) {
         struct pollfd p = {fd, POLLOUT, 0};
         while (poll(&p, 1, 100) == 0) {
             if (atomic_load(&_stopEncoder)) return 0;
+            if (ticksToUs(mach_absolute_time()) >= stallDeadline) return -1;
         }
     }
     return 1;
@@ -369,12 +399,12 @@ static void *encoderMain(void *arg) {
             if (nowUs < minNextWriteUs) usleep((useconds_t)(minNextWriteUs - nowUs));
             uint64_t t0 = mach_absolute_time();
             int sent = [self sendPacket:pkt length:n fd:fd];
+            if (sent > 0) sent = drainMediaSocket(fd, &_stopEncoder, kMediaWriteStallUs);
             if (sent == 0) break;
             if (sent < 0) {
                 [self encoderFailed:@"headphones stopped accepting audio"];
                 return;
             }
-            drainMediaSocket(fd, &_stopEncoder, 200000);
             int nf = n > 12 ? (pkt[12] & 0x0f) : 1;
             if (nf < 1) nf = 1;
             uint64_t pktUs = (uint64_t)(0.85 * ((double)nf * LDAC_RTP_FRAMES / _rate) * 1000000.0);
