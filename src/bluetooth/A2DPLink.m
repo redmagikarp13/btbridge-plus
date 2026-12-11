@@ -86,6 +86,7 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
     pthread_t _serviceThread;
     BOOL _serviceRunning;
     atomic_bool _stopService;
+    NSMutableArray<NSString *> *_probeLines;
 }
 
 - (instancetype)initWithDevice:(NSUUID *)device signaling:(L2CAPChannel *)signaling {
@@ -96,6 +97,7 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
         _av.on_command = handleCommand;
         _av.ctx = (__bridge void *)self;
         _av.trace = getenv("AVDTP_TRACE") != NULL;
+        _probeLines = [NSMutableArray array];
     }
     return self;
 }
@@ -372,13 +374,45 @@ static void *serviceLoop(void *arg) {
 }
 
 - (void)serviceUntilStopped {
-    while (!atomic_load(&_stopService)) {
+    // Diagnostic gate, off by default. The probe belongs on this thread: avdtp_service and
+    // avdtp_request both read the signaling fd, so a second reader from another thread would steal
+    // either the sink's command or our own response.
+    const BOOL probe = getenv("BTBRIDGE_SINK_PROBE") != NULL;
+    for (int iter = 0; !atomic_load(&_stopService); iter++) {
         if (!avdtp_service(&_av, 200)) {
             self.interrupted = YES;
             break;
         }
+        // ~1 s and ~6 s into the stream, so a sink that drops the stream mid-run is separable from
+        // one that never took it at all.
+        if (probe && (iter == 5 || iter == 30)) [self probeSink];
     }
 }
+
+// What the sink believes about its own endpoints while we are streaming. The per-SEP octet of a
+// DISCOVER response carries the in-use bit (bit 1), and GET_CONFIGURATION returns the configuration
+// the sink accepted for the endpoint we opened. Together they are the only report of stream state
+// available without asking the media channel to answer something, which it never does.
+- (void)probeSink {
+    uint8_t out[AVDTP_MAX_SIGNAL];
+    size_t n = 0;
+    int t = avdtp_request(&_av, AVDTP_DISCOVER, NULL, 0, out, &n, 2000);
+    NSMutableString *dis = [NSMutableString stringWithFormat:@"DISCOVER -> type %d,", t];
+    for (size_t i = 0; i + 1 < n; i += 2)
+        [dis appendFormat:@" %u%@", (unsigned)(out[i] >> 2), (out[i] & 0x02) ? @"(in-use)" : @""];
+    [_probeLines addObject:dis];
+
+    n = 0;
+    uint8_t acp = (uint8_t)(_remoteSEID << 2);
+    t = avdtp_request(&_av, AVDTP_GET_CONFIGURATION, &acp, 1, out, &n, 2000);
+    NSMutableString *cfg = [NSMutableString stringWithFormat:@"GET_CONFIGURATION(SEID %u) -> type %d,",
+                            (unsigned)_remoteSEID, t];
+    for (size_t i = 0; i < n; i++)
+        [cfg appendFormat:@" %02x", out[i]];
+    [_probeLines addObject:cfg];
+}
+
+- (NSArray<NSString *> *)sinkProbe { return [_probeLines copy]; }
 
 - (void)startServiceThread {
     atomic_store(&_stopService, false);

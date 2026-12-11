@@ -31,6 +31,12 @@ NS_ASSUME_NONNULL_BEGIN
 // Becomes YES if the sink closes or suspends the stream on its own.
 @property(atomic, readonly) BOOL interrupted;
 
+// Diagnostic, filled only when BTBRIDGE_SINK_PROBE=1: what the sink says about itself while we are
+// streaming. The signaling thread asks it for DISCOVER (each endpoint carries an in-use bit) and
+// GET_CONFIGURATION of the endpoint we configured, and the tool prints the lines. This is the only
+// observable of the sink's own stream state, because a media channel answers nothing.
+@property(nonatomic, readonly, copy) NSArray<NSString *> *sinkProbe;
+
 // Suspends and closes the stream and releases both channels.
 - (void)stop;
 
