@@ -61,8 +61,12 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
     // Measured on this sink: with a 40 ms lead the socket went idle between packets and stalled
     // for 1010 ms; unpaced it never idled and stalled at most 135 ms. So keep a real-time-rate
     // stream but always have packets ready: 300 ms ahead, at most 1 s buffered.
-    const double lead = 0.300;      // keep this much audio ahead of real time
-    const double maxLead = 1.000;   // never buffer more than this; beyond it we are only late
+    // Measurement gate, off by default: HCI traces showed the 300 ms startup burst mashing the
+    // first ~45 media SDUs together in bluetoothd's SOCK_STREAM buffer right after AVDTP START.
+    // BTBRIDGE_NO_BURST=1 starts with a 1-packet lead and paces every write so each SDU leaves alone.
+    const int noBurst = getenv("BTBRIDGE_NO_BURST") != NULL;
+    const double lead = noBurst ? 0.016 : 0.300;      // keep this much audio ahead of real time
+    const double maxLead = noBurst ? 0.064 : 1.000;   // never buffer more than this; beyond it we are only late
     const double stallLimit = 2.0;  // seconds without progress before we call it a stall
 
     double phase = 0, phaseR = 0, step = 2 * M_PI * 440 / rate;
@@ -172,6 +176,7 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
                 usleep(500);
             }
             drainWait += now() - drainStart;
+            if (noBurst) usleep(14000);
         }
         usleep(1000);
     }
