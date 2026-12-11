@@ -68,6 +68,7 @@ static BOOL isBluetoothAddress(NSString *address) {
     pthread_t _encoderThread;
     BOOL _encoderRunning;
     atomic_bool _stopEncoder;
+    id<NSObject> _activity;
     int _rate;
     int _quality;
     double _originalBuiltInRate; // restored on teardown
@@ -149,6 +150,9 @@ static BOOL isBluetoothAddress(NSString *address) {
     }
     _originalBuiltInRate = [AudioDevices nominalRateOf:builtIn];
     _address = address;
+    _activity = [NSProcessInfo.processInfo
+        beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
+                          reason:@"BTBridge LDAC audio streaming"];
     [NSUserDefaults.standardUserDefaults setObject:@{@"address" : address, @"builtInRate" : @(_originalBuiltInRate)}
                                             forKey:kRecoveryKey];
     if ((_rate != 44100 && _rate != 48000 && _rate != 88200 && _rate != 96000) ||
@@ -244,6 +248,19 @@ static void atomicMax(_Atomic uint64_t *slot, uint64_t v) {
     }
 }
 
+// One media packet per L2CAP SDU: wait until bluetoothd drains the socket send buffer
+// before writing again, so back-to-back writes never coalesce in SOCK_STREAM.
+static void drainMediaSocket(int fd, atomic_bool *stop, uint64_t timeoutUs) {
+    uint64_t deadline = ticksToUs(mach_absolute_time()) + timeoutUs;
+    for (;;) {
+        int queued = -1;
+        socklen_t qlen = sizeof queued;
+        if (getsockopt(fd, SOL_SOCKET, SO_NWRITE, &queued, &qlen) != 0 || queued <= 0) return;
+        if (atomic_load(stop) || ticksToUs(mach_absolute_time()) >= deadline) return;
+        usleep(500);
+    }
+}
+
 static void *encoderMain(void *arg) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     [(__bridge BridgeEngine *)arg encodeLoop];
@@ -272,15 +289,21 @@ static void *encoderMain(void *arg) {
 
 // Returns 1 when sent, 0 if asked to stop while waiting, -1 on error.
 - (int)sendPacket:(const uint8_t *)pkt length:(int)n fd:(int)fd {
-    for (;;) {
-        ssize_t w = write(fd, pkt, (size_t)n);
-        if (w == n) return 1;
+    size_t off = 0;
+    while (off < (size_t)n) {
+        ssize_t w = write(fd, pkt + off, (size_t)n - off);
+        if (w > 0) {
+            off += (size_t)w;
+            continue;
+        }
+        if (w < 0 && errno == EINTR) continue;
         if (w >= 0 || errno != EAGAIN) return -1;
         struct pollfd p = {fd, POLLOUT, 0};
         while (poll(&p, 1, 100) == 0) {
             if (atomic_load(&_stopEncoder)) return 0;
         }
     }
+    return 1;
 }
 
 // The encoder runs on its own real-time clock rather than on capture callbacks:
@@ -351,6 +374,7 @@ static void *encoderMain(void *arg) {
                 [self encoderFailed:@"headphones stopped accepting audio"];
                 return;
             }
+            drainMediaSocket(fd, &_stopEncoder, 200000);
             int nf = n > 12 ? (pkt[12] & 0x0f) : 1;
             if (nf < 1) nf = 1;
             uint64_t pktUs = (uint64_t)(0.85 * ((double)nf * LDAC_RTP_FRAMES / _rate) * 1000000.0);
@@ -400,6 +424,16 @@ static void *encoderMain(void *arg) {
 
 - (void)tearDown {
     [self stopEncoder];
+    if (_started) {
+        NSLog(@"btbridge: session ended (packets=%llu skipped=%llu underruns=%llu dropped=%llu maxWrite=%llums)",
+              atomic_load(&_packets), atomic_load(&_skipped), atomic_load(&_underruns),
+              atomic_load(&_ring.dropped), atomic_load(&_maxWriteUs) / 1000);
+        _started = nil;
+    }
+    if (_activity) {
+        [NSProcessInfo.processInfo endActivity:_activity];
+        _activity = nil;
+    }
     [_link stop];
     _link = nil;
     ldac_rtp_free(_encoder);
