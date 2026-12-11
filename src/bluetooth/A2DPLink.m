@@ -325,6 +325,18 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
         if (error) *error = linkError(codecBufferFullMessage(codecName));
         return NO;
     }
+    // The media transport is a second L2CAP channel on the same PSM. A separate
+    // session keeps its open/close bookkeeping apart from the signaling channel.
+    // ClassicSession init takes ~30-40 ms (XPC check-in + pairing-agent registration), so
+    // pre-opening it before SET_CONFIGURATION/OPEN avoids handing bluetoothd's A2DPService
+    // a window to claim PSM 25 right after AVDTP_OPEN accepts and before openMediaChannelTo: runs.
+    // BTBRIDGE_MEDIA_SAME_SESSION=1 borrows the signaling session instead (measured on macOS 26 /
+    // BCM_4378: bluetoothd rejects the second open locally with 0x70b).
+    _mediaBorrowedSession = _signalingOwner && getenv("BTBRIDGE_MEDIA_SAME_SESSION") != NULL;
+    _mediaSession = _mediaBorrowedSession ? _signalingOwner
+                                          : [[ClassicSession alloc] initWithName:@"btbridge.media" error:error];
+    if (!_mediaSession) return NO;
+
     if ([self request:AVDTP_SET_CONFIGURATION payload:cfg len:n] != AVDTP_MSG_ACCEPT) {
         if (error) {
             // Composed the way the two AVDTP prefixes below still are: the golden pins this
@@ -343,16 +355,6 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
         return NO;
     }
 
-    // The media transport is a second L2CAP channel on the same PSM. A separate
-    // session keeps its open/close bookkeeping apart from the signaling channel.
-    // BTBRIDGE_MEDIA_SAME_SESSION=1 borrows the signaling session instead, so both PSM 25 channels
-    // belong to the session that negotiated the stream -- bluetoothd books a channel by
-    // (session, PSM), and that is the pairing a sink would most naturally tie to an AVDTP transport
-    // channel. Off by default because the separate session is what every run so far measured.
-    _mediaBorrowedSession = _signalingOwner && getenv("BTBRIDGE_MEDIA_SAME_SESSION") != NULL;
-    _mediaSession = _mediaBorrowedSession ? _signalingOwner
-                                          : [[ClassicSession alloc] initWithName:@"btbridge.media" error:error];
-    if (!_mediaSession) return NO;
     _media = [_mediaSession openMediaChannelTo:_device psm:kPSMAVDTP error:error];
     if (!_media) return NO;
     if (_media.outMTU < (unsigned)codec->min_media_mtu) {
