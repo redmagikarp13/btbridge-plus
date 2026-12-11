@@ -303,6 +303,7 @@ static void *encoderMain(void *arg) {
     const uint64_t maxBehind = (uint64_t)(kMaxCatchUpSeconds * _rate);
     const uint64_t start = mach_absolute_time();
     uint64_t consumed = 0;
+    uint64_t minNextWriteUs = 0;
     BOOL priming = YES; // waiting for the jitter buffer to fill before playing capture
 
     while (!atomic_load(&_stopEncoder) && !_link.interrupted) {
@@ -339,6 +340,10 @@ static void *encoderMain(void *arg) {
                 return;
             }
             if (n == 0) continue;
+            // Enforce minimum inter-write spacing even during catch-up so back-to-back writes never
+            // coalesce in bluetoothd's SOCK_STREAM buffer (measured: coalesced SDUs silence the sink).
+            uint64_t nowUs = ticksToUs(mach_absolute_time() - start);
+            if (nowUs < minNextWriteUs) usleep((useconds_t)(minNextWriteUs - nowUs));
             uint64_t t0 = mach_absolute_time();
             int sent = [self sendPacket:pkt length:n fd:fd];
             if (sent == 0) break;
@@ -346,11 +351,15 @@ static void *encoderMain(void *arg) {
                 [self encoderFailed:@"headphones stopped accepting audio"];
                 return;
             }
+            int nf = n > 12 ? (pkt[12] & 0x0f) : 1;
+            if (nf < 1) nf = 1;
+            uint64_t pktUs = (uint64_t)(0.85 * ((double)nf * LDAC_RTP_FRAMES / _rate) * 1000000.0);
+            minNextWriteUs = ticksToUs(mach_absolute_time() - start) + pktUs;
             atomicMax(&_maxWriteUs, ticksToUs(mach_absolute_time() - t0));
             atomic_fetch_add(&_packets, 1);
             atomic_fetch_add(&_bytes, (uint64_t)n);
         }
-        usleep(1000);
+        usleep(500);
     }
     if (_link.interrupted && !atomic_load(&_stopEncoder)) [self encoderFailed:@"headphones ended the stream"];
 }
