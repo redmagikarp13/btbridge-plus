@@ -115,7 +115,17 @@ static xpc_object_t peerArgs(NSUUID *device) {
     // Lucid also claims kCBMsgArgIsPrivilegedDaemon here; bluetoothd serves everything
     // this needs without it, so we don't.
     xpc_object_t args = emptyDict();
-    xpc_dictionary_set_value(args, "kCBMsgArgOptions", emptyDict());
+    xpc_object_t checkInOpts = emptyDict();
+    // Measurement gate, off by default. bluetoothd logs every channel open with "packetBased:0",
+    // and in that mode the fd we get back is a byte stream: bluetoothd decides where to cut the
+    // L2CAP SDUs, so two RTP packets can land in one SDU and the sink's depacketizer sees garbage
+    // (A2DP carries at most one media packet per SDU). This is the only packet-mode knob in the
+    // daemon, so one run with it set answers whether the silence is a framing problem.
+    // Env: BTBRIDGE_PACKET_BASED_L2CAP=1.
+    if (getenv("BTBRIDGE_PACKET_BASED_L2CAP")) {
+        xpc_dictionary_set_int64(checkInOpts, "kCBManagerRequiresPacketBasedLEL2CAPInterface", 1);
+    }
+    xpc_dictionary_set_value(args, "kCBMsgArgOptions", checkInOpts);
     xpc_dictionary_set_int64(args, "kCBMsgArgVersion", 20161219);
     xpc_dictionary_set_int64(args, "kCBMsgArgType", 3);
     xpc_dictionary_set_string(args, "kCBMsgArgName", name.UTF8String ?: "btbridge");
@@ -292,6 +302,18 @@ static xpc_object_t peerArgs(NSUUID *device) {
 #pragma mark - Channels
 
 - (BOOL)requestChannel:(NSUUID *)device psm:(uint16_t)psm timeout:(double)timeout {
+    // An answer that arrived while nobody was waiting is still sitting here. Our retry cadence
+    // leaves a 15 ms gap between attempts and bluetoothd answers in about 17 ms, so a success can
+    // land exactly in that gap: draining the semaphore and sending another request would open a
+    // second channel on bluetoothd's side (measured: two "New Endpoint created" while we reported
+    // result 454) and hide the one we already have. Only a success sets _openFd, so that is the
+    // pending test.
+    __block BOOL pending = NO;
+    dispatch_sync(_queue, ^{
+        pending = self->_openFd >= 0;
+    });
+    if (pending) return YES;
+
     [self drain:_channelEvent];
     xpc_object_t args = peerArgs(device);
     xpc_dictionary_set_int64(args, "kCBMsgArgPSM", psm);
@@ -377,10 +399,12 @@ static xpc_object_t peerArgs(NSUUID *device) {
         if (self.invalidated)
             *error = makeError(@"bluetoothd closed the connection");
         else if (answered)
+            // Report the window we actually used, not the default constant: with
+            // BTBRIDGE_MEDIA_OPEN_WINDOW the two differ, and a wrong number here reads as data.
             *error = makeError(@"L2CAP open still refused (bluetoothd result %lld) after retrying for %.1f s",
-                               result, kMediaOpenWindowSeconds);
+                               result, window);
         else
-            *error = makeError(@"no answer to L2CAP open on PSM 0x%x within %.1f s", psm, kMediaOpenWindowSeconds);
+            *error = makeError(@"no answer to L2CAP open on PSM 0x%x within %.1f s", psm, window);
     }
     return nil;
 }
