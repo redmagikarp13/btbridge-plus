@@ -31,9 +31,9 @@ static const int64_t kResultNoLink = 1804;
 // How long the take-over keeps polling for the link to come back.
 static const double kTakeOverWindowSeconds = 15;
 // How long the media open keeps retrying transient refusals (spec 008 D-2). Short on
-// purpose: unlike takeOverAVDTP:, the ACL already exists here and a 454 answers
-// immediately, so one that outlives this window means macOS kept the PSM - insisting
-// longer is fighting it deliberately.
+// purpose: unlike takeOverAVDTP:, the ACL already exists here and a 454 answers at once.
+// VERIFICADO: outliving it is not macOS keeping PSM 25 - bluetoothd's own connect took the
+// same 454 mid-stream, then OI_OK ~8 s later (docs/protocol.md:50-82; peer refusal = INFERIDO).
 static const double kMediaOpenWindowSeconds = 3.0;
 
 static NSError *makeError(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
@@ -282,12 +282,12 @@ static xpc_object_t peerArgs(NSUUID *device) {
     xpc_dictionary_set_int64(opts, "kCBConnectOptionConnectionOptionResetDisconnectionHistory", 1);
     // Measurement gate, off by default. A known-good macOS A2DP source sends a services-
     // suppression array on the CONNECT (msg 45) rather than on the channel open (msg 29, which
-    // it also leaves empty). Without it, macOS's own A2DP service attaches during the connect
-    // window and then refuses our second PSM 25 channel with result 454.
-    //
-    // Measured on macOS 26 / BCM_4378: bluetoothd reacts to the key (result 453 shows up, which
-    // we never saw without it) but media drainage does not improve, so it stays opt-in.
-    // Env: BTBRIDGE_SUPPRESS_SERVICES=1.
+    // it also leaves empty). VERIFICADO (2026-12-10): key off, 2 of 2 media opens answered 454;
+    // key on, 4 of 7 opened, 3 still refused. The old reading here (macOS's A2DP attaches and
+    // refuses our second PSM 25 channel) is INFERIDO and now doubtful: 454 is a peer refusal
+    // (docs/protocol.md:50-82), and one 2026-12-10 run answered 454 with macOS's A2DP absent.
+    // Measured on macOS 26 / BCM_4378: bluetoothd reacts to the key (453 shows up, unseen without
+    // it) but drainage does not improve, so it stays opt-in. Env: BTBRIDGE_SUPPRESS_SERVICES=1.
     if (getenv("BTBRIDGE_SUPPRESS_SERVICES")) {
         xpc_object_t services = xpc_array_create(NULL, 0);
         xpc_array_append_value(services, xpc_int64_create(0x1000));

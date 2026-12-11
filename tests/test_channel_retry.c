@@ -7,9 +7,11 @@
 // is compared to itself.
 //
 // The two transient codes and their sources:
-//   454  = PSM 25 already owned by macOS's A2DP (docs/protocol.md:47-48). Transient
-//          while the system service hands the PSM back; treating it as terminal is
-//          what killed 4 of 6 on-air runs on 2026-12-06.
+//   454  = refused, and transient (docs/protocol.md:50-82, "What 454 is"). VERIFICADO there:
+//          bluetoothd's own AVDTP connect to the same device, while one of our sessions was
+//          active, came back 454 and then OI_OK about 8 s later - so it is not macOS holding
+//          PSM 25 and not a dead end. INFERIDO: the peer refuses PSM 25 now and may accept it
+//          later. Treating it as terminal is what killed 4 of 6 on-air runs on 2026-12-06.
 //   1804 = no ACL to the device yet (kResultNoLink, src/bluetooth/ClassicSession.m:29;
 //          the same value is documented in docs/protocol.md:47).
 // Everything else - success (0) included - is terminal: an unknown code must not turn
@@ -39,7 +41,7 @@ static void expect_retry(const char *what, int64_t result, bool want) {
 
 int main(void) {
     // The transient pair.
-    expect_retry("454 (PSM owned by macOS's A2DP) retries", 454, true);
+    expect_retry("454 (peer refused PSM 25, transient) retries", 454, true);
     expect_retry("1804 (no ACL yet, kResultNoLink) retries", 1804, true);
     // Success is not a failure to retry.
     expect_retry("0 (success) does not retry", 0, false);

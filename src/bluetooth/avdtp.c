@@ -352,8 +352,21 @@ size_t avdtp_build_set_configuration(uint8_t remote_seid, uint8_t local_seid, ui
 // there would be faith, not a test (the lesson of spec 002 D-8).
 //
 // The transient codes, with the source of each:
-//   454  = refused, PSM 25 already owned by macOS's A2DP (docs/protocol.md:47-48).
-//          Transient while the system service hands the PSM back.
+//   454  = refused, and transient. NOT "PSM 25 already owned by macOS's A2DP", which this
+//          comment claimed until 2026-12-10. VERIFICADO (bluetoothd's own log, macOS 26 /
+//          BCM_4378): while one of our sessions was active on the device, bluetoothd's own
+//          AVDTP connect came back `AVDTP_CONNECT_CFM(..., result= STATUS 454)`, with
+//          `AVDTP did not find a2dp handle from CID with result STATUS 454` and `No signal
+//          (status=65535)` in the same window, and `result=OI_OK` about 8 s later - the
+//          stack that owns macOS's A2DP is refused too and gets through afterwards: not a
+//          reservation, not a dead end. docs/protocol.md:50-82 has the lines.
+//          INFERIDO from that log: the peer refuses the L2CAP connection on PSM 25 now and
+//          may accept it later; capturing the L2CAP connection response for a 454 on the
+//          air would confirm it, a 454 synthesized by bluetoothd would refute it.
+//          Consequence, VERIFICADO: macOS contends for the device during our runs - its own
+//          connect takes a 454 in the middle of our stream - and that is interference the
+//          bridged socket gives us no control over. What it costs on the media path is not
+//          measured. The bounded retry window stays the right policy.
 //   1804 = no ACL to the device yet (kResultNoLink, ClassicSession.m:29; the same value
 //          is documented in docs/protocol.md:47).
 // Success (0) and every other result are terminal: an unknown code must not become a

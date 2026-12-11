@@ -44,8 +44,42 @@ Events arrive for every device a session has seen, so they must be filtered by
 `kCBMsgArgDeviceUUID`. An XPC error event means bluetoothd went away; the session and
 all its channels are dead.
 
-Channel-open results seen: 0 = ok; 1804 = no ACL to the device yet; 454 = refused
-(PSM 25 already owned by macOS's A2DP).
+Channel-open results seen: 0 = ok; 1804 = no ACL to the device yet; 454 = refused, and
+transient (see "What 454 is" below).
+
+## What 454 is
+
+VERIFICADO (bluetoothd's own log, macOS 26 / BCM_4378, 2026-12-10, while one of our sessions was
+active on the same device): bluetoothd tried to connect on its own and got the same result we
+do.
+
+    19:28:47.632  Stack.AVDTP  AVDTP_Connect(addr=...)
+    19:28:48.139  Stack.AVDTP  AVDTP_CONNECT_CFM(..., result= STATUS 454)
+    19:28:48.139  Stack.AVDTP  AVDTP did not find a2dp handle from CID with result STATUS 454
+    19:28:53.049  Stack.AVDTP  No signal (status=65535)
+    19:40:06.596  Stack.AVDTP  AVDTP_CONNECT_CFM(..., result= STATUS ...)
+    19:40:14.996  Stack.AVDTP  AVDTP_CONNECT_CFM(..., result=OI_OK)
+
+The 19:40:06 line is a second 454 (its result value is elided in the capture); 19:40:14 is about
+8 s later.
+
+So 454 is **not** "PSM 25 already owned by macOS's A2DP", the reading this file carried until
+2026-12-10: bluetoothd, which owns macOS's A2DP, was refused as well, and the same stack got
+through about 8 s later. It is not a permanent reservation either.
+
+INFERIDO: 454 is the **peer** refusing the L2CAP connection on PSM 25 now, and possibly
+accepting it later. Premise: our open (event 27's `kCBMsgArgResult`) and bluetoothd's own AVDTP
+connect report the same code for the same PSM, and the log shows no local reservation behind
+it. Refute it on the air: capture the L2CAP connection response for a 454 - a peer-side refusal
+confirms the reading, a 454 synthesized by bluetoothd for its own bookkeeping would refute it.
+
+Consequence, VERIFICADO: macOS contends for the device during our runs - bluetoothd issues its
+own `AVDTP_Connect` in the middle of our stream and takes a 454. That is interference the
+bridged socket gives us no control over.
+
+Consequence, INFERIDO and not measured: what that contention costs on the media path. What the
+same window does support is the policy - a bounded retry window stays right, and 454 is not a
+structural dead end.
 
 ## Sockets
 
