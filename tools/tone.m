@@ -67,6 +67,20 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
 
     double phase = 0, phaseR = 0, step = 2 * M_PI * 440 / rate;
     const int split = getenv("TONE_SPLIT") != NULL;
+    // TONE_PCM=<file> streams real audio instead of a synthesized sine: raw interleaved float32LE
+    // stereo at the same rate the stream uses (ffmpeg -f f32le -acodec pcm_f32le -ar 48000 -ac 2).
+    // Two reasons this matters: a 0.2-amplitude sine at 440 Hz is painful over many runs, and a
+    // constant tone never exercises libldac's bitrate control the way real program material does.
+    const char *pcmpath = getenv("TONE_PCM");
+    FILE *pcmf = NULL;
+    if (pcmpath) {
+        pcmf = fopen(pcmpath, "rb");
+        if (!pcmf) {
+            fprintf(stderr, "FAIL: TONE_PCM set but %s can't be read: %s\n", pcmpath, strerror(errno));
+            return NO;
+        }
+        printf("streaming real audio from %s (f32le interleaved stereo, %d Hz)\n", pcmpath, rate);
+    }
     long framesSent = 0, packets = 0, bytes = 0, eagains = 0, drainedLate = 0;
     double worstStall = 0, drainWait = 0, t0 = now();
     while (now() - t0 < seconds && !link.interrupted) {
@@ -75,19 +89,30 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
             framesSent = (long)((now() - t0 + maxLead) * rate);
         }
         while (framesSent < due) {
-            for (int i = 0; i < LDAC_RTP_FRAMES; i++) {
-                float vl = 0.2f * (float)sin(phase);
-                phase += step;
-                // TONE_SPLIT puts a different pitch in each channel (440 Hz left, 880 Hz right) so
-                // the sink's channel handling becomes observable: one pitch per ear means both
-                // channels arrive, one pitch only means a channel is dropped or swapped.
-                if (split) {
-                    float vr = 0.2f * (float)sin(phaseR);
-                    phaseR += step * 2;
-                    pcm[2 * i] = vl;
-                    pcm[2 * i + 1] = vr;
-                } else {
-                    pcm[2 * i] = pcm[2 * i + 1] = vl;
+            if (pcmf) {
+                // One block of real audio, looping at end of file so a run longer than the clip still
+                // shows whether the sink keeps playing rather than starting and going quiet.
+                size_t want = (size_t)LDAC_RTP_FRAMES * 2, got = fread(pcm, sizeof *pcm, want, pcmf);
+                if (got < want) {
+                    rewind(pcmf);
+                    got += fread(pcm + got, sizeof *pcm, want - got, pcmf);
+                }
+                while (got < want) pcm[got++] = 0.f; // a clip shorter than one block: pad silence
+            } else {
+                for (int i = 0; i < LDAC_RTP_FRAMES; i++) {
+                    float vl = 0.2f * (float)sin(phase);
+                    phase += step;
+                    // TONE_SPLIT puts a different pitch in each channel (440 Hz left, 880 Hz right) so
+                    // the sink's channel handling becomes observable: one pitch per ear means both
+                    // channels arrive, one pitch only means a channel is dropped or swapped.
+                    if (split) {
+                        float vr = 0.2f * (float)sin(phaseR);
+                        phaseR += step * 2;
+                        pcm[2 * i] = vl;
+                        pcm[2 * i + 1] = vr;
+                    } else {
+                        pcm[2 * i] = pcm[2 * i + 1] = vl;
+                    }
                 }
             }
             framesSent += LDAC_RTP_FRAMES;
@@ -150,6 +175,7 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
         }
         usleep(1000);
     }
+    if (pcmf) fclose(pcmf);
     double elapsed = now() - t0;
     printf("sent %ld packets in %.2f s, %.1f pkt/s, %.0f kbps (EAGAIN %ld, worst stall %.0f ms)%s\n",
            packets, elapsed, packets / elapsed, bytes * 8 / 1000.0 / elapsed, eagains, worstStall * 1000,
@@ -183,6 +209,7 @@ int main(int argc, const char *argv[]) {
         ldac_rtp *enc = NULL;
         L2CAPChannel *sig = [s takeOverAVDTP:dev error:&err];
         A2DPLink *link = sig ? [[A2DPLink alloc] initWithDevice:dev signaling:sig] : nil;
+        link.signalingOwner = s; // only used with BTBRIDGE_MEDIA_SAME_SESSION=1
         if (link && [link startLDACAtRate:rate error:&err]) {
             printf("streaming LDAC %d Hz, quality %d, media MTU %u\n", rate, quality, link.mediaMTU);
             enc = ldac_rtp_create(rate, quality, link.mediaMTU);
