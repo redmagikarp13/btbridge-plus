@@ -6,6 +6,8 @@
 #include <string.h>
 
 #include "avdtp.h"
+_Static_assert(AVDTP_START == 0x07, "AVDTP 1.3 Table 8.5: START is 0x07");
+_Static_assert(AVDTP_CLOSE == 0x08, "AVDTP 1.3 Table 8.5: CLOSE is 0x08");
 #include "avdtp_fixtures.h"
 
 typedef struct {
@@ -25,12 +27,10 @@ static const msg kMessages[] = {
     {"DISCOVER command from sink", {0x40, 0x01}, 2},
     {"SET_CONFIGURATION accept", {0x42, 0x03}, 2},
     {"DELAY_REPORT command", {0x50, 0x0d, 0x04, 0x07, 0xd0}, 5},
-    // Signal ids per AVDTP: 0x07 is CLOSE, 0x08 is START. Both were inverted here and in avdtp.h
-    // until 2026-12-10, when an on-air trace showed the sink answering our "START" as a CLOSE. The
-    // 0x07 two lines above is a DELAY_REPORT payload byte, not a signal id.
-    {"START accept", {0x62, 0x08}, 2},
+    // Signal ids per Bluetooth SIG AVDTP 1.3 Table 8.5: 0x07 is START, 0x08 is CLOSE.
+    {"START accept", {0x62, 0x07}, 2},
     {"OPEN reject", {0x73, 0x06, 0x31}, 3},
-    {"START reject", {0x83, 0x08, 0x0c, 0x31}, 4},
+    {"START reject", {0x83, 0x07, 0x0c, 0x31}, 4},
     {"general reject", {0x91, 0x0e}, 2},
     {"SUSPEND command from sink", {0xa0, 0x09, 0x0c}, 3},
 };
