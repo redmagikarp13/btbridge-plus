@@ -32,6 +32,25 @@ static const double kMaxQueuedSeconds = 0.25;
 static const double kJitterSeconds = 0.030;
 // If sending stalls for longer than this, resume from "now" instead of bursting.
 static const double kMaxCatchUpSeconds = 0.050;
+// Peak TPDF dither amplitude (~-90.5 dBFS peak, ~-98 dBFS RMS) injected only on
+// digital silence so sinks do not stall on hundreds of byte-identical zero LDAC frames.
+static const float kSilenceDitherAmplitude = 3.0e-5f;
+
+static void applySilenceKeepaliveDither(float *pcm, int sampleCount, uint32_t *rngState) {
+    uint32_t s = *rngState ? *rngState : 0x9e3779b9u;
+    for (int i = 0; i < sampleCount; i++) {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        float u1 = (float)(s & 0xffffu) * (1.0f / 65536.0f);
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        float u2 = (float)(s & 0xffffu) * (1.0f / 65536.0f);
+        pcm[i] += (u1 - u2) * kSilenceDitherAmplitude;
+    }
+    *rngState = s;
+}
 
 static NSError *engineError(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 static NSError *engineError(NSString *fmt, ...) {
@@ -358,6 +377,7 @@ static void *encoderMain(void *arg) {
     uint64_t consumed = 0;
     uint64_t minNextWriteUs = 0;
     BOOL priming = YES; // waiting for the jitter buffer to fill before playing capture
+    uint32_t ditherState = 0x9e3779b9u;
 
     while (!atomic_load(&_stopEncoder) && !_link.interrupted) {
         uint64_t due = ticksToUs(mach_absolute_time() - start) * (uint64_t)_rate / 1000000;
@@ -370,8 +390,8 @@ static void *encoderMain(void *arg) {
                 queued = jitter;
             }
             if (priming && queued >= jitter) priming = NO;
+            float peak = 0;
             if (!priming && pcm_ring_read(&_ring, pcm, LDAC_RTP_FRAMES)) {
-                float peak = 0;
                 for (int i = 0; i < LDAC_RTP_FRAMES * 2; i++) peak = fmaxf(peak, fabsf(pcm[i]));
                 uint32_t bits;
                 memcpy(&bits, &peak, sizeof bits);
@@ -385,6 +405,7 @@ static void *encoderMain(void *arg) {
                     atomic_fetch_add(&_underruns, 1);
                 }
             }
+            if (peak < 1e-6f) applySilenceKeepaliveDither(pcm, LDAC_RTP_FRAMES * 2, &ditherState);
             consumed += LDAC_RTP_FRAMES;
 
             int n = ldac_rtp_encode(_encoder, pcm, pkt);
