@@ -19,6 +19,10 @@ typedef void (^SystemAudioHandler)(const float *frames, uint32_t count);
 // so nothing blares out of the speakers while the headphones are being taken over.
 - (nullable instancetype)initWithError:(NSError **)error;
 
+// Creates a tap bound to a specific output device's stream 0 so the tap matches
+// that device's nominal sample rate (e.g. 96 kHz; global taps default to 48 kHz).
+- (nullable instancetype)initWithDeviceUID:(nullable NSString *)deviceUID error:(NSError **)error;
+
 // Starts delivering audio, clocked by whatever the default output device is now.
 - (BOOL)startWithHandler:(SystemAudioHandler)handler error:(NSError **)error;
 

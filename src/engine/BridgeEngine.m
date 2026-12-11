@@ -216,9 +216,9 @@ static BOOL isBluetoothAddress(NSString *address) {
     // headphones might still expose can never become the default route.
     if (builtIn != kAudioObjectUnknown && [AudioDevices defaultOutput] != builtIn) [AudioDevices setDefaultOutput:builtIn];
 
-    // A tap takes its format from the default output at creation time, so create the
-    // capture tap only now that the speakers (at _rate) are the default.
-    _tap = [[SystemAudioTap alloc] initWithError:error];
+    // Bind the capture tap to the built-in output stream so it matches _rate (e.g. 96 kHz);
+    // global process taps always open at 48 kHz even when the speakers are clocked higher.
+    _tap = [[SystemAudioTap alloc] initWithDeviceUID:[AudioDevices UIDOf:builtIn] error:error];
     if (!_tap) return NO;
     [_muteTap stop];
     _muteTap = nil;
@@ -407,7 +407,8 @@ static void *encoderMain(void *arg) {
             }
             int nf = n > 12 ? (pkt[12] & 0x0f) : 1;
             if (nf < 1) nf = 1;
-            uint64_t pktUs = (uint64_t)(0.85 * ((double)nf * LDAC_RTP_FRAMES / _rate) * 1000000.0);
+            int frameSamples = _rate > 48000 ? LDAC_RTP_FRAMES * 2 : LDAC_RTP_FRAMES;
+            uint64_t pktUs = (uint64_t)(0.85 * ((double)nf * frameSamples / _rate) * 1000000.0);
             minNextWriteUs = ticksToUs(mach_absolute_time() - start) + pktUs;
             atomicMax(&_maxWriteUs, ticksToUs(mach_absolute_time() - t0));
             atomic_fetch_add(&_packets, 1);

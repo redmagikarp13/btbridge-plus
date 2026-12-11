@@ -53,8 +53,16 @@ static NSString *stringProperty(AudioDeviceID dev, AudioObjectPropertySelector s
 }
 
 + (BOOL)setDefaultOutput:(AudioDeviceID)device {
+    if ([self defaultOutput] == device) return YES;
     AudioObjectPropertyAddress addr = globalAddress(kAudioHardwarePropertyDefaultOutputDevice);
-    return AudioObjectSetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, sizeof device, &device) == 0;
+    if (AudioObjectSetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, sizeof device, &device) != 0) return NO;
+    // CoreAudio propagates default-route switches asynchronously.
+    for (int i = 0; i < 40 && [self defaultOutput] != device; i++) usleep(25 * 1000);
+    return [self defaultOutput] == device;
+}
+
++ (nullable NSString *)UIDOf:(AudioDeviceID)device {
+    return device == kAudioObjectUnknown ? nil : stringProperty(device, kAudioDevicePropertyDeviceUID);
 }
 
 + (AudioDeviceID)builtInOutput {

@@ -29,7 +29,7 @@ static NSString *defaultOutputUID(void) {
 
 @interface SystemAudioTap ()
 // initWithError:, optionally leaving local playback audible (for the permission probe).
-- (instancetype)initMuting:(BOOL)mute error:(NSError **)error;
+- (instancetype)initMuting:(BOOL)mute deviceUID:(nullable NSString *)deviceUID error:(NSError **)error;
 @end
 
 @implementation SystemAudioTap {
@@ -42,7 +42,7 @@ static NSString *defaultOutputUID(void) {
 }
 
 + (void)requestPermission {
-    SystemAudioTap *probe = [[SystemAudioTap alloc] initMuting:NO error:NULL];
+    SystemAudioTap *probe = [[SystemAudioTap alloc] initMuting:NO deviceUID:nil error:NULL];
     if (![probe startWithHandler:^(const float *frames, uint32_t count) {
         }
                            error:NULL])
@@ -52,13 +52,18 @@ static NSString *defaultOutputUID(void) {
 }
 
 - (instancetype)initWithError:(NSError **)error {
-    return [self initMuting:YES error:error];
+    return [self initMuting:YES deviceUID:nil error:error];
 }
 
-- (instancetype)initMuting:(BOOL)mute error:(NSError **)error {
+- (instancetype)initWithDeviceUID:(nullable NSString *)deviceUID error:(NSError **)error {
+    return [self initMuting:YES deviceUID:deviceUID error:error];
+}
+
+- (instancetype)initMuting:(BOOL)mute deviceUID:(nullable NSString *)deviceUID error:(NSError **)error {
     if (!(self = [super init])) return nil;
     _tap = _aggregate = kAudioObjectUnknown;
-    _desc = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:@[]];
+    _desc = deviceUID ? [[CATapDescription alloc] initExcludingProcesses:@[] andDeviceUID:deviceUID withStream:0]
+                      : [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:@[]];
     _desc.name = @"btbridge";
     _desc.privateTap = YES;
     _desc.muteBehavior = mute ? CATapMutedWhenTapped : CATapUnmuted;

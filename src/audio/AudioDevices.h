@@ -13,6 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 // The Mac's own speakers / headphone jack, or kAudioObjectUnknown if there is none.
 + (AudioDeviceID)builtInOutput;
++ (nullable NSString *)UIDOf:(AudioDeviceID)device;
 
 // The output device macOS creates for Bluetooth headphones while it owns their audio
 // (UID "AA-BB-CC-DD-EE-FF:output"), or kAudioObjectUnknown if it doesn't exist now.
