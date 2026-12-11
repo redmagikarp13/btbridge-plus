@@ -68,6 +68,7 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
     const double lead = noBurst ? 0.016 : 0.300;      // keep this much audio ahead of real time
     const double maxLead = noBurst ? 0.064 : 1.000;   // never buffer more than this; beyond it we are only late
     const double stallLimit = 2.0;  // seconds without progress before we call it a stall
+    double minNextWrite = 0;
 
     double phase = 0, phaseR = 0, step = 2 * M_PI * 440 / rate;
     const int split = getenv("TONE_SPLIT") != NULL;
@@ -138,6 +139,10 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
                 }
             }
 
+            if (noBurst && minNextWrite > 0) {
+                double waitSec = minNextWrite - now();
+                if (waitSec > 0) usleep((useconds_t)(waitSec * 1e6));
+            }
             size_t off = 0;
             double stallStart = now();
             while (off < toWrite) {
@@ -176,9 +181,13 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
                 usleep(500);
             }
             drainWait += now() - drainStart;
-            if (noBurst) usleep(14000);
+            if (noBurst) {
+                int nf = pkt[12] & 0x0f;
+                if (nf < 1) nf = 1;
+                minNextWrite = now() + 0.85 * ((double)nf * LDAC_RTP_FRAMES / rate);
+            }
         }
-        usleep(1000);
+        usleep(noBurst ? 500 : 1000);
     }
     if (pcmf) fclose(pcmf);
     double elapsed = now() - t0;
