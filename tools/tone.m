@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <stdlib.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -33,11 +34,29 @@ static double now(void) {
 // pacing to decode, so bursting faster than real time is not an option.
 static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
     float pcm[LDAC_RTP_FRAMES * 2];
-    uint8_t pkt[LDAC_RTP_MAX_PACKET];
+    // Bigger than LDAC_RTP_MAX_PACKET on purpose: BTBRIDGE_PAD_TO_MTU can pad a packet up to the
+    // channel's outMTU (895 measured), which libldac's own 679 cap never reaches on its own.
+    uint8_t pkt[1024];
     int fd = link.mediaFd;
     if (fd < 0 || fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) < 0) {
         fprintf(stderr, "FAIL: could not make the media socket non-blocking\n");
         return NO;
+    }
+    // What kind of socket did bluetoothd hand us? This decides whether a write() is one L2CAP SDU
+    // or just bytes in a stream that bluetoothd cuts wherever it likes -- A2DP carries at most one
+    // media packet per SDU, so a stream socket makes framing a guess instead of a fact.
+    int sotype = 0;
+    socklen_t sotypeLen = sizeof sotype;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &sotype, &sotypeLen) == 0) {
+        const char *name = sotype == SOCK_STREAM ? "SOCK_STREAM (bluetoothd cuts the SDUs)"
+                          : sotype == SOCK_SEQPACKET ? "SOCK_SEQPACKET (one write = one SDU)"
+                          : sotype == SOCK_DGRAM ? "SOCK_DGRAM" : "unknown";
+        int sndbuf = 0;
+        socklen_t sndbufLen = sizeof sndbuf;
+        getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, &sndbufLen);
+        printf("media socket: type=%d %s, SO_SNDBUF=%d\n", sotype, name, sndbuf);
+    } else {
+        printf("media socket: SO_TYPE unavailable (%s)\n", strerror(errno));
     }
     // Measured on this sink: with a 40 ms lead the socket went idle between packets and stalled
     // for 1010 ms; unpaced it never idled and stalled at most 135 ms. So keep a real-time-rate
@@ -46,7 +65,8 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
     const double maxLead = 1.000;   // never buffer more than this; beyond it we are only late
     const double stallLimit = 2.0;  // seconds without progress before we call it a stall
 
-    double phase = 0, step = 2 * M_PI * 440 / rate;
+    double phase = 0, phaseR = 0, step = 2 * M_PI * 440 / rate;
+    const int split = getenv("TONE_SPLIT") != NULL;
     long framesSent = 0, packets = 0, bytes = 0, eagains = 0, drainedLate = 0;
     double worstStall = 0, drainWait = 0, t0 = now();
     while (now() - t0 < seconds && !link.interrupted) {
@@ -56,19 +76,43 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
         }
         while (framesSent < due) {
             for (int i = 0; i < LDAC_RTP_FRAMES; i++) {
-                float v = 0.2f * (float)sin(phase);
+                float vl = 0.2f * (float)sin(phase);
                 phase += step;
-                pcm[2 * i] = pcm[2 * i + 1] = v;
+                // TONE_SPLIT puts a different pitch in each channel (440 Hz left, 880 Hz right) so
+                // the sink's channel handling becomes observable: one pitch per ear means both
+                // channels arrive, one pitch only means a channel is dropped or swapped.
+                if (split) {
+                    float vr = 0.2f * (float)sin(phaseR);
+                    phaseR += step * 2;
+                    pcm[2 * i] = vl;
+                    pcm[2 * i + 1] = vr;
+                } else {
+                    pcm[2 * i] = pcm[2 * i + 1] = vl;
+                }
             }
             framesSent += LDAC_RTP_FRAMES;
             int n = ldac_rtp_encode(enc, pcm, pkt);
             if (n < 0) { fprintf(stderr, "FAIL: LDAC encoder error\n"); return NO; }
             if (n == 0) continue;
 
+            // Measurement gate, off by default. The media fd is a SOCK_STREAM, so bluetoothd -- not
+            // us -- decides where the L2CAP SDUs are cut. A write of exactly outMTU bytes becomes
+            // exactly one SDU under a greedy segmenter, a fill-and-flush one, or an MPS-sized one,
+            // so BTBRIDGE_PAD_TO_MTU=<bytes> takes framing out of the picture in a single run.
+            size_t toWrite = (size_t)n;
+            const char *padEnv = getenv("BTBRIDGE_PAD_TO_MTU");
+            if (padEnv) {
+                size_t want = strtoul(padEnv, NULL, 0);
+                if (want > (size_t)n && want <= sizeof pkt) {
+                    memset(pkt + n, 0, want - (size_t)n);
+                    toWrite = want;
+                }
+            }
+
             size_t off = 0;
             double stallStart = now();
-            while (off < (size_t)n) {
-                ssize_t w = write(fd, pkt + off, (size_t)n - off);
+            while (off < toWrite) {
+                ssize_t w = write(fd, pkt + off, toWrite - off);
                 if (w > 0) { off += (size_t)w; continue; }
                 if (w < 0 && errno == EINTR) continue;
                 if (w < 0 && errno == EAGAIN) {
@@ -87,7 +131,7 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
                 return NO;
             }
             packets++;
-            bytes += n;
+            bytes += (long)toWrite;
 
             // One media packet per L2CAP SDU: wait for bluetoothd to drain the send queue before
             // the next write. Two RTP packets in the queue at once get re-cut into a single SDU,
@@ -112,6 +156,7 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
            link.interrupted ? " (headphones ended the stream)" : "");
     printf("drained between packets: %.2f s total, %ld times we gave up waiting (200 ms)\n", drainWait, drainedLate);
     printf("real time at this geometry is ~62.5 pkt/s at MQ (187.5 applies to HQ)\n");
+    if (split) printf("TONE_SPLIT: 440 Hz in the left channel, 880 Hz in the right\n");
     return !link.interrupted;
 }
 
@@ -148,7 +193,8 @@ int main(int argc, const char *argv[]) {
         }
 
         ldac_rtp_free(enc);
-        [link stop];
+        [link stop]; // joins the signaling thread: after this the probe lines are final
+        for (NSString *p in link.sinkProbe) printf("sink probe: %s\n", p.UTF8String);
         [s closeChannelTo:dev psm:kPSMAVDTP];
         link = nil;
         sig = nil;
