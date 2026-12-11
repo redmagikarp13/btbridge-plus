@@ -14,6 +14,15 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (instancetype)initWithDevice:(NSUUID *)device signaling:(L2CAPChannel *)signaling;
 
+// The session that handed out `signaling`. Ignored unless BTBRIDGE_MEDIA_SAME_SESSION=1, which makes
+// the media transport channel open on this session instead of on a separate "btbridge.media" one.
+// Worth measuring: bluetoothd books an L2CAP channel by (session, PSM), so today the second PSM 25
+// channel is requested by a different session than the one whose signaling channel carried
+// SET_CONFIGURATION and OPEN. What we see on air -- every command accepted, then the sink reporting
+// its endpoints not in use and refusing SUSPEND -- is what a transport channel the sink does not
+// tie to the stream would look like.
+@property(nonatomic, strong, nullable) ClassicSession *signalingOwner;
+
 // Brings a stream at sampleRate to STREAMING on an endpoint of the codec `codec` describes:
 // the link finds the sink's endpoint by identity (codec_type and, for a vendor codec, the two
 // ids - not by name), asks the vtable for the codec information element and wraps it in

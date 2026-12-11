@@ -87,6 +87,7 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
     BOOL _serviceRunning;
     atomic_bool _stopService;
     NSMutableArray<NSString *> *_probeLines;
+    BOOL _mediaBorrowedSession;
 }
 
 - (instancetype)initWithDevice:(NSUUID *)device signaling:(L2CAPChannel *)signaling {
@@ -344,7 +345,13 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
 
     // The media transport is a second L2CAP channel on the same PSM. A separate
     // session keeps its open/close bookkeeping apart from the signaling channel.
-    _mediaSession = [[ClassicSession alloc] initWithName:@"btbridge.media" error:error];
+    // BTBRIDGE_MEDIA_SAME_SESSION=1 borrows the signaling session instead, so both PSM 25 channels
+    // belong to the session that negotiated the stream -- bluetoothd books a channel by
+    // (session, PSM), and that is the pairing a sink would most naturally tie to an AVDTP transport
+    // channel. Off by default because the separate session is what every run so far measured.
+    _mediaBorrowedSession = _signalingOwner && getenv("BTBRIDGE_MEDIA_SAME_SESSION") != NULL;
+    _mediaSession = _mediaBorrowedSession ? _signalingOwner
+                                          : [[ClassicSession alloc] initWithName:@"btbridge.media" error:error];
     if (!_mediaSession) return NO;
     _media = [_mediaSession openMediaChannelTo:_device psm:kPSMAVDTP error:error];
     if (!_media) return NO;
@@ -435,9 +442,13 @@ static void *serviceLoop(void *arg) {
     }
     _streaming = NO;
     _remoteSEID = 0;
-    if (_media) [_mediaSession closeChannelTo:_device psm:kPSMAVDTP];
+    // A borrowed session must not be asked to close by PSM here: that PSM also carries the signaling
+    // channel, so the request says nothing about which of the two to drop. The caller owns that
+    // session and closes what it created.
+    if (_media && !_mediaBorrowedSession) [_mediaSession closeChannelTo:_device psm:kPSMAVDTP];
     _media = nil;
     _mediaSession = nil;
+    _mediaBorrowedSession = NO;
 }
 
 - (void)dealloc {
