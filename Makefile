@@ -140,6 +140,15 @@ $(BUILD)/test_codec_vtable: tests/test_codec_vtable.c src/codec/a2dp_codec.h src
 	$(CC) $(CFLAGS) $(INCLUDES) tests/test_codec_vtable.c src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c \
 		src/codec/ldac_rtp.c src/bluetooth/avdtp.c $(LDAC_LIB) -o $@ $(LDFLAGS)
 
+# aptX classic configuration selection (spec 003 REQ-1/REQ-4, plan D-F). Links only aptx_rtp.c,
+# which includes no <libavcodec/*>: that separation (plan D-C') is what lets this run in `make test`
+# on a machine without FFmpeg. The encoder adapter that does call libavcodec is planned as a
+# separate target, `make test-aptx` (plan D-C'), and is not here yet. No $(FRAMEWORKS): the binary
+# pulls in no Obj-C, like the others.
+$(BUILD)/test_codec_aptx: tests/test_codec_aptx.c src/codec/aptx_rtp.c src/codec/aptx_rtp.h \
+		src/codec/a2dp_codec.h src/bluetooth/avdtp.h | $(BUILD)
+	$(CC) $(CFLAGS) $(INCLUDES) tests/test_codec_aptx.c src/codec/aptx_rtp.c -o $@ $(LDFLAGS)
+
 # Retry policy for the media-channel open (spec 008 REQ-2). Links avdtp.c for
 # avdtp_channel_open_retryable, the same function ClassicSession.m's open loop calls.
 # No $(FRAMEWORKS): the binary pulls in no Obj-C, same as the other test binaries.
@@ -159,21 +168,24 @@ $(BUILD)/test_channel_retry: tests/test_channel_retry.c src/bluetooth/avdtp.c sr
 # $(INCLUDES) the same search paths as the $(APP) rule) and emits nothing. T4 is the trap it closes:
 # once the engine reads the vtable's fields, `test:` would still not have compiled the layer the
 # drift gate claims to protect. Measured on this machine: 0 warnings, CONFIG=release and debug.
-test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden $(BUILD)/test_codec_vtable $(BUILD)/test_channel_retry \
+test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden $(BUILD)/test_codec_vtable $(BUILD)/test_codec_aptx \
+		$(BUILD)/test_channel_retry \
 		scripts/check-golden-strings.sh src/bluetooth/A2DPLink.m tests/test_codec_golden.c
 	$(CC) -fsyntax-only $(OBJCFLAGS) $(INCLUDES) src/bluetooth/A2DPLink.m
 	./scripts/check-golden-strings.sh
 	./$(BUILD)/test_avdtp
 	./$(BUILD)/test_codec_golden
 	./$(BUILD)/test_codec_vtable
+	./$(BUILD)/test_codec_aptx
 	./$(BUILD)/test_channel_retry
 
-# All four tests under ASan/UBSan. The golden variant matters because its localCapabilities
+# All five tests under ASan/UBSan. The golden variant matters because its localCapabilities
 # builder writes built[14] via 14 unchecked built[n++] stores (no capacity guard), and
 # ldac_rtp_create is called on paths that today return before its calloc.
 test-asan: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h tests/avdtp_fixtures.h \
 		tests/test_codec_golden.c src/codec/ldac_rtp.c src/codec/ldac_rtp.h $(LDAC_DIR)/inc/ldacBT.h \
 		tests/test_codec_vtable.c src/codec/a2dp_codec.h src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c \
+		tests/test_codec_aptx.c src/codec/aptx_rtp.c src/codec/aptx_rtp.h \
 		tests/test_channel_retry.c $(LDAC_LIB) | $(BUILD)
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
 		tests/test_avdtp.c src/bluetooth/avdtp.c -o $(BUILD)/test_avdtp_asan
@@ -195,6 +207,12 @@ test-asan: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h tests/
 		tests/test_codec_vtable.c src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c src/codec/ldac_rtp.c \
 		src/bluetooth/avdtp.c $(LDAC_LIB) -o $(BUILD)/test_codec_vtable_asan
 	./$(BUILD)/test_codec_vtable_asan
+	# The aptX config selection writes one octet into a caller buffer, and several of its rows hand
+	# it a NULL out/out_len or a zero capacity - so this variant is what proves no store happens on
+	# those paths. Still no libavcodec: aptx_rtp.c links none.
+	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
+		tests/test_codec_aptx.c src/codec/aptx_rtp.c -o $(BUILD)/test_codec_aptx_asan
+	./$(BUILD)/test_codec_aptx_asan
 	# The retry policy is a pure comparison, but it runs under the same sanitizers so
 	# every test binary in `test:` has an ASan/UBSan counterpart.
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
