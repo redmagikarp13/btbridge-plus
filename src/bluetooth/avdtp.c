@@ -282,20 +282,26 @@ const char *a2dp_codec_name(const a2dp_codec_caps *c) {
     }
 }
 
-// The inverse of avdtp_parse_codec above. Before spec 002 T3 this assembly lived inside
-// startLDACAtRate:error: (pre-T3 A2DPLink.m:180-194), where no C test could reach it: the golden
-// that pins REQ-5's bytes was a transcription of those lines, so a swapped pair of stores here
-// would have shipped green. Moving it here makes the golden executable
-// (tests/test_codec_golden.c calls this and compares 16 bytes), which is plan 002's decision D-8.
+// One media codec capability element: what our own source endpoint advertises, and the tail of a
+// SET_CONFIGURATION payload. avdtp.h:117-139 documents the latter; the two differ by the two SEID
+// octets and by nothing else, so avdtp_build_set_configuration below is this function with a header
+// stapled on (spec 003 T5, plan D-G) rather than a second copy of the byte assembly. One copy is the
+// point: A2DPLink.m answered GET_CAPABILITIES from a hardcoded 14-octet array whose length octet was
+// the literal 10, so it advertised LDAC whatever codec was negotiated and could not say 9 for a codec
+// with one information byte.
 //
 // Field order and widths are the ones avdtp_parse_codec reads back, which the LDAC capture in
-// tests/avdtp_fixtures.h confirms against the wire: two SEID octets, the MEDIA_TRANSPORT category
-// with an empty body, then MEDIA_CODEC whose body is the media-type octet (0x00 = audio), the
-// codec type, - for a vendor codec only - the 4-byte vendor id and 2-byte vendor codec id, both
-// little-endian, and finally the codec's own information bytes.
-size_t avdtp_build_set_configuration(uint8_t remote_seid, uint8_t local_seid, uint8_t codec_type,
-                                     uint32_t vendor_id, uint16_t vendor_codec_id, const uint8_t *info,
-                                     size_t info_len, uint8_t *out, size_t out_cap) {
+// tests/avdtp_fixtures.h confirms against the wire: the MEDIA_TRANSPORT category with an empty body,
+// then MEDIA_CODEC whose body is the media-type octet (0x00 = audio), the codec type, - for a vendor
+// codec only - the 4-byte vendor id and 2-byte vendor codec id, both little-endian, and finally the
+// codec's own information bytes. A non-vendor codec (SBC, AAC - avdtp.h:42-43) gets no vendor header,
+// so its body is 2 + info_len: the same rule avdtp_parse_codec applies (avdtp.c:253 only takes ids
+// when the type is vendor), and the store order above is shared by both shapes.
+//
+// Returns the total written, or 0 writing nothing when out_cap cannot hold that, when info is NULL
+// with a non-zero info_len, or when the body is longer than one length octet can express.
+size_t avdtp_build_local_capability(uint8_t codec_type, uint32_t vendor_id, uint16_t vendor_codec_id,
+                                    const uint8_t *info, size_t info_len, uint8_t *out, size_t out_cap) {
     if (!out) return 0;
     // info_len == 0 with a NULL info is "no information bytes", which is writable; a non-zero
     // length with nowhere to read it from is a caller bug, and refusing beats memcpy(NULL).
@@ -316,12 +322,10 @@ size_t avdtp_build_set_configuration(uint8_t remote_seid, uint8_t local_seid, ui
     const size_t category = 2 + ids + info_len; // media type + codec type + ids + info
     // The category length is one octet on the wire (parse_codec reads caps[i + 1], avdtp.c:245).
     if (category > 0xff) return 0;
-    const size_t total = 2 + 2 + 2 + category; // SEIDs + transport pair + codec pair + body
+    const size_t total = 2 + 2 + category; // transport pair + codec pair + body
     if (total > out_cap) return 0;
 
     size_t n = 0;
-    out[n++] = (uint8_t)(remote_seid << 2); // ACP octet: SEID in bits 7..2
-    out[n++] = (uint8_t)(local_seid << 2);  // ICI octet, same shift
     out[n++] = AVDTP_CAT_MEDIA_TRANSPORT;    // avdtp.h:36
     out[n++] = 0;                            // its body is empty (length 0)
     out[n++] = AVDTP_CAT_MEDIA_CODEC;        // avdtp.h:37
@@ -344,6 +348,29 @@ size_t avdtp_build_set_configuration(uint8_t remote_seid, uint8_t local_seid, ui
         n += info_len;
     }
     return n;
+}
+
+// The inverse of avdtp_parse_codec above. Before spec 002 T3 this assembly lived inside
+// startLDACAtRate:error: (pre-T3 A2DPLink.m:180-194), where no C test could reach it: the golden
+// that pins REQ-5's bytes was a transcription of those lines, so a swapped pair of stores here
+// would have shipped green. Moving it here makes the golden executable
+// (tests/test_codec_golden.c calls this and compares 16 bytes), which is plan 002's decision D-8.
+//
+// Two SEID octets, then exactly the capability element built above: same categories, same computed
+// length octet, same refusal rule, so one payload cannot drift away from the other now that both
+// come from one place (spec 003 T5). The refusal checks stay satisfied by delegation - out_cap below
+// 2 has nowhere for the SEIDs, and the element builder writes nothing unless the whole element fits,
+// which is why a rejected call still leaves the caller's buffer untouched.
+size_t avdtp_build_set_configuration(uint8_t remote_seid, uint8_t local_seid, uint8_t codec_type,
+                                     uint32_t vendor_id, uint16_t vendor_codec_id, const uint8_t *info,
+                                     size_t info_len, uint8_t *out, size_t out_cap) {
+    if (!out || out_cap < 2) return 0;
+    const size_t element = avdtp_build_local_capability(codec_type, vendor_id, vendor_codec_id, info, info_len,
+                                                        out + 2, out_cap - 2);
+    if (!element) return 0;
+    out[0] = (uint8_t)(remote_seid << 2); // ACP octet: SEID in bits 7..2
+    out[1] = (uint8_t)(local_seid << 2);  // ICI octet, same shift
+    return element + 2;
 }
 
 // Retry policy for bluetoothd's L2CAP channel-open results (spec 008 REQ-2). The Obj-C

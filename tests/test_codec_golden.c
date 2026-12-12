@@ -10,10 +10,11 @@
 //   * [E] executable - the value comes from calling production code, or from a production
 //     header macro, so it cannot be a self-comparison: ldac_rtp_config and ldac_rtp_create
 //     (src/codec/ldac_rtp.c), avdtp_parse_codec, a2dp_codec_name and - since T3 -
-//     avdtp_build_set_configuration (src/bluetooth/avdtp.c:296-347), the LDAC adapter's
-//     select_config (src/codec/a2dp_codec_ldac.c), and the codec identity / geometry macros in
-//     avdtp.h and ldac_rtp.h. ldac_rtp_create is called only on its refusal paths here (an
-//     unsupported rate, an MTU under the minimum); a successful create is deliberately not
+//     avdtp_build_set_configuration (src/bluetooth/avdtp.c:364-374), which since spec 003 T5
+//     delegates its capability tail to avdtp_build_local_capability (avdtp.c:303-351), the LDAC
+//     adapter's select_config (src/codec/a2dp_codec_ldac.c), and the codec identity / geometry
+//     macros in avdtp.h and ldac_rtp.h. ldac_rtp_create is called only on its refusal paths here
+//     (an unsupported rate, an MTU under the minimum); a successful create is deliberately not
 //     exercised, so it never returns bytes to pin.
 //   * [T] transcription - startLDACAtRate:error: is an Objective-C instance method and still
 //     cannot be called from a C harness. What it ASSEMBLES became production C in T3, so the
@@ -48,12 +49,12 @@
 // Residual values - things that exist NOWHERE except this transcription (no production call
 // and no macro reproduces them). Status after T3 and its fix round, item by item:
 //   * the SEID << 2 shift used to place an endpoint id in an ACP byte (pre-T3 :182-183): now
-//     production (avdtp.c:323-324), pinned [E] by both goldens below;
+//     production (avdtp.c:371-372), pinned [E] by both goldens below;
 //   * the literal 10 for the MEDIA_CODEC element length (pre-T3 :187): now computed
-//     (avdtp.c:316), pinned [E] as 2 + 6 + info_len;
-//   * the 0x00 audio octet (pre-T3 :188): now production (avdtp.c:329), pinned [E];
+//     (avdtp.c:322), pinned [E] as 2 + 6 + info_len;
+//   * the 0x00 audio octet (pre-T3 :188): now production (avdtp.c:333), pinned [E];
 //   * the ORDER of the six vendor identity bytes (pre-T3 :190-191): now production
-//     (avdtp.c:335-340), pinned [E] against kLdacIds, the transcription of that inline array;
+//     (avdtp.c:339-344), pinned [E] against kLdacIds, the transcription of that inline array;
 //   * kLocalSEID = 1 (A2DPLink.m:10, passed to the builder at :318) - a file static in an Obj-C
 //     file, so still transcribed. It is the whole difference between kGoldenReq5 (local SEID 2)
 //     and kGoldenProduction (local SEID 1, the bytes on the wire);
@@ -136,12 +137,12 @@
 //   * avdtp.h:47-48 name the pair A2DP_VENDOR_SONY = 0x0000012d and A2DP_CODEC_LDAC = 0x00aa,
 //     which reads swapped next to BlueZ's naming. The wire result is nevertheless correct
 //     and self-consistent here: the builder writes vendor_id then vendor_codec_id little-endian
-//     (avdtp.c:335-340) and avdtp.c:254-255 parses a sink's element in that same order, so
+//     (avdtp.c:339-344) and avdtp.c:254-255 parses a sink's element in that same order, so
 //     a2dp_codec_name (avdtp.c:276) matches LDAC both ways. Pinned as is.
 //   * pre-T3 A2DPLink.m:180 reserved cfg[32] and wrote 16 bytes into it with no length check,
 //     the overflow plan D-5 sizes away. It is gone: the buffer is now 8 + 6 +
 //     A2DP_CODEC_MAX_CONFIG (A2DPLink.m:318), the builder returns 0 rather than clipping
-//     (avdtp.c:320) and refuses an information element no length octet can hold (avdtp.c:315).
+//     (avdtp.c:326) and refuses an information element no length octet can hold (avdtp.c:321).
 //   * The comment at A2DPLink.m:160 gives "rejected (error 0x31)" as its example, but the
 //     code that emits it is at :163 ("rejected, error 0x%02x"). The golden pins the code,
 //     not the stale comment.
@@ -334,7 +335,7 @@ static void check_config_element(void) {
         expect_long("[E] channel byte is stereo", w[1], LDACBT_CHANNEL_MODE_STEREO);
     }
     // A sink advertising all four rates says 0x3c - the value in the captured capability
-    // element below and in A2DPLink.m:61's localCapabilities. Built here by OR-ing the
+    // element below and in A2DPLink.m:72's localCapabilities. Built here by OR-ing the
     // four supported rate bits, so neither literal comes from memory.
     expect_long("[E] union of the four LDAC rate bits", acc, 0x3c);
 
@@ -363,7 +364,7 @@ static void check_config_element(void) {
 //
 // The `if (cap < ...) return 0;` guard below was, when T1 was written, a divergence: the
 // hand-written code reserved cfg[32] and wrote its 16 bytes with no length check at all,
-// which is the overflow plan D-5 sizes away. T3 closed that - avdtp.c:320 refuses a short
+// which is the overflow plan D-5 sizes away. T3 closed that - avdtp.c:326 refuses a short
 // out_cap - so this builder's guard is now the mirror of production behaviour rather than an
 // addition to it, and the out_cap case is asserted against the real function too.
 //
@@ -374,7 +375,7 @@ static size_t build_ldac_set_configuration(uint8_t remote_seid, uint8_t local_se
                                            size_t cap) {
     uint8_t wanted[2];
     if (!ldac_rtp_config(sample_rate, wanted)) return 0;
-    if (cap < 2 + 2 + 2 + 2 + 6 + sizeof wanted) return 0;  // mirrors avdtp.c:320
+    if (cap < 2 + 2 + 2 + 2 + 6 + sizeof wanted) return 0;  // mirrors avdtp.c:326
 
     size_t n = 0;
     cfg[n++] = (uint8_t)(remote_seid << 2); // pre-T3 :182
@@ -383,7 +384,7 @@ static size_t build_ldac_set_configuration(uint8_t remote_seid, uint8_t local_se
     cfg[n++] = 0;                           // pre-T3 :185: media transport has no body
     cfg[n++] = AVDTP_CAT_MEDIA_CODEC;       // pre-T3 :186, avdtp.h:37
     cfg[n++] = 10;                          // pre-T3 :187: literal then; == 2 + 6 + 2,
-                                            // which avdtp.c:316 now computes from info_len
+                                            // which avdtp.c:322 now computes from info_len
     cfg[n++] = 0x00;                        // pre-T3 :188: media codec 0 = audio
     cfg[n++] = A2DP_CODEC_VENDOR;           // pre-T3 :189, avdtp.h:44
     // pre-T3 :190 kept the next six bytes in an inline array (ldacIds, transcribed at
@@ -617,12 +618,12 @@ static void check_build_set_configuration(void) {
                                                     wanted, sizeof wanted, NULL, 32),
                 0);
 
-    // The information-length contract the T3 fix round added at avdtp.c:315. Unreachable from this
+    // The information-length contract the T3 fix round added at avdtp.c:321. Unreachable from this
     // tree - the link caps info_len at codec->max_config_len (A2DPLink.m:305) and avdtp_parse_codec
     // clamps to sizeof out->info (avdtp.c:259) - pinned because avdtp.h states this builder as the
     // API for the adapters spec 002 REQ-8 and spec 005 register, and because the two SIZE_MAX cases
     // are the ones that used to get through everything else. category is size_t arithmetic
-    // (avdtp.c:316): with the vendor header (ids = 6) an info_len of (size_t)-1 makes category 7 and
+    // (avdtp.c:322): with the vendor header (ids = 6) an info_len of (size_t)-1 makes category 7 and
     // one of (size_t)-7 makes it 0, so the length-octet guard passes, total passes out_cap, and the
     // only thing left was a memcpy of that length over a 32-byte buffer.
     // Declared here because both this boundary case and the non-vendor shape case below need an
@@ -771,13 +772,15 @@ static void check_geometry(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Our own capability element (A2DPLink.m:60-65): the other place the six identity bytes
-// are typed. T3 does not rewrite this array, but it shares ldacIds' bytes, so drift in
-// the vendor header would surface here too.
+// Our own capability element: the other place the six identity bytes are typed. The array
+// localCapabilities hardcoded until spec 003 T5 is what kLocalCaps below transcribes; T5 deleted it
+// and derives the element from the vtable, so this check still pins the bytes while
+// tests/test_avdtp_advertise.c pins what production writes. The vendor header is shared with
+// ldacIds, so drift there would surface here too.
 // ---------------------------------------------------------------------------
 
 static void check_local_capabilities(void) {
-    // Transcribed from A2DPLink.m:61-62.
+    // Transcribed from pre-T5 A2DPLink.m:61-62, the array this task removed.
     static const uint8_t kLocalCaps[14] = {AVDTP_CAT_MEDIA_TRANSPORT, 0, AVDTP_CAT_MEDIA_CODEC, 10, 0x00,
                                            A2DP_CODEC_VENDOR, kLdacIds[0], kLdacIds[1], kLdacIds[2],
                                            kLdacIds[3], kLdacIds[4], kLdacIds[5], 0x3c, 0x01};
@@ -814,7 +817,7 @@ static void check_local_capabilities(void) {
                            LDACBT_SAMPLING_FREQ_096000);
     built[n++] = LDACBT_CHANNEL_MODE_STEREO;
 
-    expect_long("[T] localCapabilities length (A2DPLink.m:64)", (long)n, 14);
+    expect_long("[T] localCapabilities length (pre-T5 A2DPLink.m:64)", (long)n, 14);
     expect_bytes("[T] localCapabilities == macro-derived identity + all-rate mask", built, n, kLocalCaps,
                  sizeof kLocalCaps);
     expect_true("[E] the macro-derived all-rate mask includes the 48 kHz bit ldac_rtp_config returns",

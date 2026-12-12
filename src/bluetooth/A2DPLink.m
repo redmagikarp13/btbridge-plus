@@ -3,6 +3,8 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
+// The readback diagnostic prints to stderr, the way avdtp.c's trace does.
+#include <stdio.h>
 
 #include "a2dp_codec.h"
 #include "avdtp.h"
@@ -54,19 +56,29 @@ static NSString *codecUnreasonedMessage(NSString *codecName) {
     return [NSString stringWithFormat:@"%@ couldn't be configured for these headphones", codecName];
 }
 
-// Our source endpoint's capabilities: media transport + LDAC, all four rates, stereo.
-// TODO(spec 002 T6): the ids below are LDAC's whatever codec is negotiated; announcing the
-// source's own endpoints per codec is T6's scope (REQ-8), not this file's.
-static size_t localCapabilities(uint8_t *out) {
-    static const uint8_t caps[] = {AVDTP_CAT_MEDIA_TRANSPORT, 0, AVDTP_CAT_MEDIA_CODEC, 10, 0x00, A2DP_CODEC_VENDOR,
-                                   0x2d, 0x01, 0x00, 0x00, 0xaa, 0x00, 0x3c, 0x01};
-    memcpy(out, caps, sizeof caps);
-    return sizeof caps;
+// Our source endpoint's own capabilities: the media transport category and a media codec category
+// built from the negotiated vtable's identity, so a peer that asks what this endpoint can do is
+// told the truth about the codec it is about to be handed (spec 003 T5, plan D-G). Nothing here is
+// LDAC's by construction any more: not the vendor id octets and not the length octet, which used to
+// be the literal 10 and is now 2 + 6 + info_len for a vendor codec. The element carries no SEIDs -
+// the only difference to what startWithCodec: sends - and both come from one builder
+// (avdtp_build_local_capability, avdtp.h:141-157), so advertising one codec while configuring
+// another would take a change to that builder rather than to two places in this file.
+//
+// `info` / `info_len` are the information bytes this endpoint can produce for that codec; the codec
+// layer owns them and this file only carries them, which is what the _advInfo ivar is for. Returns 0
+// with nothing written when the element does not fit `cap` or its length is past what one octet
+// expresses (the builder's rules, avdtp.h:134-136).
+static size_t localCapabilities(const a2dp_codec_vtable *codec, const uint8_t *info, size_t info_len, uint8_t *out,
+                                size_t cap) {
+    return avdtp_build_local_capability(codec->codec_type, codec->vendor_id, codec->vendor_codec_id, info, info_len,
+                                        out, cap);
 }
 
 @interface A2DPLink ()
 @property(atomic, readwrite) BOOL interrupted;
 - (uint8_t)answer:(const avdtp_msg *)cmd resp:(uint8_t *)resp len:(size_t *)len;
+- (void)readBackConfiguration:(uint8_t)seid;
 @end
 
 static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, size_t *resp_len) {
@@ -88,6 +100,17 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
     atomic_bool _stopService;
     NSMutableArray<NSString *> *_probeLines;
     BOOL _mediaBorrowedSession;
+    // What this endpoint advertises: the codec, and the information bytes we can produce for it
+    // (localCapabilities above reads the pair). Both move together, in startWithCodec:, so an answer
+    // never mixes one codec's identity with another codec's element.
+    // TODO(spec 005): these are the link's copy of knowledge that belongs to the vtable.
+    // a2dp_codec_vtable has select_config - what this codec can do against one sink's advertisement at
+    // one rate - and no field for what it can do at all, so the codec that works today keeps its
+    // numbers here rather than behind the contract. a2dp_codec.h:89-93 already notes the field split
+    // for the same reason; moving the advertisement there is a contract change, outside this task.
+    const a2dp_codec_vtable *_codec;
+    uint8_t _advInfo[A2DP_CODEC_MAX_CONFIG];
+    size_t _advInfoLen;
 }
 
 - (instancetype)initWithDevice:(NSUUID *)device signaling:(L2CAPChannel *)signaling {
@@ -99,6 +122,18 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
         _av.ctx = (__bridge void *)self;
         _av.trace = getenv("AVDTP_TRACE") != NULL;
         _probeLines = [NSMutableArray array];
+        // The LDAC endpoint macOS already sees, so that nothing about the stream that works today
+        // changes before one is negotiated (plan D-G's byte-identity rule). The two octets are the
+        // ones the hardcoded array removed by this task carried: the union of
+        // LDACBT_SAMPLING_FREQ_044100 | _048000 | _088200 | _096000 (0x3c) and
+        // LDACBT_CHANNEL_MODE_STEREO (0x01), per third_party/libldac/inc/ldacBT.h:506-512 and :535 -
+        // the same OR tests/test_codec_golden.c:816 builds, so the value is derived in a test and not
+        // remembered. They stay two numbers rather than the header macros because including ldacBT.h
+        // here would put libldac's vocabulary inside the signaling layer.
+        _codec = &a2dp_codec_ldac;
+        _advInfo[0] = 0x3c;
+        _advInfo[1] = 0x01;
+        _advInfoLen = 2;
     }
     return self;
 }
@@ -129,8 +164,13 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
             *len = 1;
             return AVDTP_MSG_REJECT;
         }
-        *len = localCapabilities(resp);
-        return AVDTP_MSG_ACCEPT;
+        // The buffer is the caller's avdtp_signaling response array, AVDTP_MAX_SIGNAL bytes
+        // (src/bluetooth/avdtp.c:52). A 0 from the builder means the element could not be written at
+        // all; answering ACCEPT with an empty payload would be a malformed message, so this rejects
+        // generically instead - and deliberately adds no error site, which is what the string guard
+        // counts (spec 003 D-K: 17 today).
+        *len = localCapabilities(_codec, _advInfo, _advInfoLen, resp, AVDTP_MAX_SIGNAL);
+        return *len ? AVDTP_MSG_ACCEPT : AVDTP_MSG_GENERAL_REJECT;
     case AVDTP_SET_CONFIGURATION:
         resp[0] = 0;
         resp[1] = kErrSEPInUse;
@@ -305,12 +345,33 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
     // length is checked before it is handed to the builder (plan D-5's guard, before any copy).
     // Pinned as kErrTooLongFmt; one branch says it, so the literal stays here rather than in a
     // helper, which is what the gate's exactly-once rule wants for a single site.
-    if (info_len > codec->max_config_len) {
+    // The second term is the same contract read from this side: the advertisement array below is
+    // A2DP_CODEC_MAX_CONFIG bytes, and a2dp_codec.h:87-88 states an adapter's declaration "must stay
+    // <= A2DP_CODEC_MAX_CONFIG", so anything that passes the first term and fails this one declared
+    // more than the contract allows. That is what the sentence says, and it is why no new message is
+    // needed here (spec 003 D-K).
+    if (info_len > codec->max_config_len || info_len > sizeof _advInfo) {
         if (error)
             *error = linkError(
                 [NSString stringWithFormat:@"%@ returned a configuration element longer than it declared", codecName]);
         return NO;
     }
+
+    // This endpoint now advertises the codec it is about to stream, with this element. A capability is
+    // not a configuration - AVDTP asks what an endpoint can do at all, and separately what it is set
+    // to now (AVDTP_GET_CAPABILITIES / AVDTP_GET_CONFIGURATION, avdtp.h:13-15) - so an element for the
+    // codec already advertised WIDENS the advertisement rather than replacing it. For LDAC that is the
+    // no-op this task needs: the OR of the all-rate default and the one rate just selected is the
+    // default itself, so the bytes this endpoint answers with on the path that works today do not
+    // change (plan D-G). A different codec replaces them outright, because those octets are bytes of a
+    // different codec's meaning and there is nothing to union.
+    if (_codec == codec && _advInfoLen == info_len) {
+        for (size_t i = 0; i < info_len; i++) _advInfo[i] |= info[i];
+    } else {
+        memcpy(_advInfo, info, info_len);
+        _advInfoLen = info_len;
+    }
+    _codec = codec;
 
     // AVDTP wrapping of that element, in production C: 2 SEID octets, an empty MEDIA_TRANSPORT,
     // then MEDIA_CODEC with its length computed as 2 + 6 + info_len for a vendor codec. The
@@ -349,6 +410,14 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
     }
     _remoteSEID = seid;
 
+    // The one place the sink is asked what it took, off by default (spec 003 D-F): the octet it
+    // reports is the only direct evidence there is of what the configuration it just accepted means,
+    // and it is measured in the window where asking is harmless - after its ACCEPT, before OPEN.
+    // Never during the stream: the signaling fd has exactly one reader at a time by construction
+    // (serviceUntilStopped: keeps the probe on the service thread for that reason), and a media
+    // channel answers nothing at all (see the sinkProbe property comment in A2DPLink.h).
+    if (getenv("BTBRIDGE_APTX_READBACK") != NULL) [self readBackConfiguration:seid];
+
     uint8_t acp = (uint8_t)(seid << 2);
     if ([self request:AVDTP_OPEN payload:&acp len:1] != AVDTP_MSG_ACCEPT) {
         if (error) *error = linkError([@"AVDTP OPEN: " stringByAppendingString:self.lastOutcome]);
@@ -372,6 +441,37 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
     _streaming = YES;
     [self startServiceThread];
     return YES;
+}
+
+#pragma mark - Reading the configuration back
+
+// GET_CONFIGURATION of the endpoint we just configured, printed and forgotten. Every outcome is a
+// line - a reject, a timeout, an answer that does not parse - because this is the measurement spec
+// 003 D-F asks for and not a step of the stream: nothing here may change what the sink and we go on
+// to do. Written to stderr like avdtp.c's trace does (avdtp.c:13-15), and not through the linkError
+// helper: a diagnostic is not an NSError, and the string guard pins the number of those sites (D-K).
+//
+// The payload is the ACP octet - the SEID shifted left by 2, the same octet OPEN, START and
+// probeSink: use (AVDTP_DISCOVER's SEID field, avdtp.h:64-69). The answer is that octet again
+// followed by the categories, so avdtp_parse_codec runs on out + 1: `info` below is the codec
+// information the sink believes it was configured with, which for aptX classic is the one octet the
+// E8 question is about.
+- (void)readBackConfiguration:(uint8_t)seid {
+    uint8_t out[AVDTP_MAX_SIGNAL];
+    size_t n = 0;
+    uint8_t acp = (uint8_t)(seid << 2);
+    int t = avdtp_request(&_av, AVDTP_GET_CONFIGURATION, &acp, 1, out, &n, 2000);
+    fprintf(stderr, "readback: GET_CONFIGURATION(SEID %u) -> type %d,", (unsigned)seid, t);
+    for (size_t i = 0; i < n; i++) fprintf(stderr, " %02x", out[i]);
+    a2dp_codec_caps back;
+    // The parser zeroes the struct, so a false return leaves it empty and unread; only a true one
+    // prints the decoded fields. n > 1 because out + 1 must be inside the response.
+    if (n > 1 && avdtp_parse_codec(out + 1, n - 1, &back)) {
+        fprintf(stderr, " | codec 0x%02x ids %08x:%04x info", (unsigned)back.codec_type, (unsigned)back.vendor_id,
+                (unsigned)back.vendor_codec_id);
+        for (size_t i = 0; i < back.info_len; i++) fprintf(stderr, " %02x", back.info[i]);
+    }
+    fprintf(stderr, "\n");
 }
 
 #pragma mark - Signaling while streaming

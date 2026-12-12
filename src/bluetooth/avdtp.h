@@ -138,6 +138,24 @@ size_t avdtp_build_set_configuration(uint8_t remote_seid, uint8_t local_seid, ui
                                      uint32_t vendor_id, uint16_t vendor_codec_id, const uint8_t *info,
                                      size_t info_len, uint8_t *out, size_t out_cap);
 
+// The same payload without the two SEID octets: one media codec CAPABILITY element, which is what an
+// endpoint is asked for and what it answers with. avdtp_build_set_configuration above is this function
+// with the SEIDs in front of it (spec 003 T5, plan D-G), so the two cannot disagree about the length
+// octet or about the byte order of the vendor ids.
+//
+// Arguments and their sources are the builder's: codec_type is an A2DP_CODEC_* value (avdtp.h:41-45),
+// the two ids are written little-endian and only when codec_type == A2DP_CODEC_VENDOR, and info /
+// info_len are the codec's own information bytes. A non-vendor codec gets no vendor header, so its
+// media codec body is 2 + info_len; for a vendor codec it is 2 + 6 + info_len.
+//
+// Writes out[0..total) and returns total: 2 MEDIA_TRANSPORT octets (category + zero length) + 2
+// MEDIA_CODEC octets (category + length) + that length. LDAC with its 2-byte element gives 14 bytes
+// and a category length of 10; aptX classic with one octet gives 13 and 9. Returns 0, writing nothing,
+// when out_cap cannot hold that, when info is NULL with a non-zero info_len, or when the length would
+// not fit its single length octet - the same three rules as the builder above, which calls this one.
+size_t avdtp_build_local_capability(uint8_t codec_type, uint32_t vendor_id, uint16_t vendor_codec_id,
+                                    const uint8_t *info, size_t info_len, uint8_t *out, size_t out_cap);
+
 // Whether a bluetoothd L2CAP channel-open result deserves another attempt inside the
 // media open's bounded window (ClassicSession.m openMediaChannelTo:psm:error:).
 // Transient: 454 (refused, and transient - not macOS holding PSM 25: bluetoothd's own

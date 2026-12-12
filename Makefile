@@ -177,6 +177,19 @@ $(BUILD)/test_codec_aptx: tests/test_codec_aptx.c src/codec/aptx_rtp.c src/codec
 		src/codec/a2dp_codec.h src/bluetooth/avdtp.h | $(BUILD)
 	$(CC) $(CFLAGS) $(INCLUDES) tests/test_codec_aptx.c src/codec/aptx_rtp.c -o $@ $(LDFLAGS)
 
+# What our own source endpoint advertises (spec 003 T5, plan D-G): avdtp_build_local_capability, the
+# twin of avdtp_build_set_configuration without the two SEID octets. It links the production LDAC
+# adapter so the LDAC pin runs on that vtable's real fields instead of on a copy of them, which
+# pulls ldac_rtp.c and libldac along - both vendored, so `make test` still asks for no Homebrew
+# (plan D-C'). aptx_rtp.h is included for the config bits only; no .c of the aptX layer is linked
+# here, and the adapter that needs libavcodec stays in test-aptx. No $(FRAMEWORKS): no Obj-C.
+$(BUILD)/test_avdtp_advertise: tests/test_avdtp_advertise.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h \
+		src/codec/a2dp_codec.h src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c \
+		src/codec/ldac_rtp.c src/codec/ldac_rtp.h src/codec/aptx_rtp.h \
+		$(LDAC_DIR)/inc/ldacBT.h tests/avdtp_fixtures.h $(LDAC_LIB) | $(BUILD)
+	$(CC) $(CFLAGS) $(INCLUDES) tests/test_avdtp_advertise.c src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c \
+		src/codec/ldac_rtp.c src/bluetooth/avdtp.c $(LDAC_LIB) -o $@ $(LDFLAGS)
+
 # aptX float-to-s32 sample scale (spec 003 REQ-7, plan D-E). No .c is linked at all: f2s32 is
 # inline in src/codec/aptx_scale.h and the scale is a pure decision, and that header includes no
 # <libavcodec/*>, so this belongs in `test:` rather than in `test-aptx` (plan D-C'). aptx_rtp.h is
@@ -218,7 +231,7 @@ $(BUILD)/test_channel_retry: tests/test_channel_retry.c src/bluetooth/avdtp.c sr
 # once the engine reads the vtable's fields, `test:` would still not have compiled the layer the
 # drift gate claims to protect. Measured on this machine: 0 warnings, CONFIG=release and debug.
 test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden $(BUILD)/test_codec_vtable $(BUILD)/test_codec_aptx \
-		$(BUILD)/test_aptx_scale $(BUILD)/test_channel_retry \
+		$(BUILD)/test_avdtp_advertise $(BUILD)/test_aptx_scale $(BUILD)/test_channel_retry \
 		scripts/check-golden-strings.sh src/bluetooth/A2DPLink.m tests/test_codec_golden.c
 	$(CC) -fsyntax-only $(OBJCFLAGS) $(INCLUDES) src/bluetooth/A2DPLink.m
 	./scripts/check-golden-strings.sh
@@ -226,6 +239,7 @@ test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden $(BUILD)/test_codec_vtable 
 	./$(BUILD)/test_codec_golden
 	./$(BUILD)/test_codec_vtable
 	./$(BUILD)/test_codec_aptx
+	./$(BUILD)/test_avdtp_advertise
 	./$(BUILD)/test_aptx_scale
 	./$(BUILD)/test_channel_retry
 
@@ -259,13 +273,14 @@ test-aptx-asan:
 		src/codec/aptx_rtp.c -o $(BUILD)/test_aptx_encode_asan $(FFMPEG_LIBS)
 	./$(BUILD)/test_aptx_encode_asan
 
-# All six tests under ASan/UBSan. The golden variant matters because its localCapabilities
+# All seven tests under ASan/UBSan. The golden variant matters because its localCapabilities
 # builder writes built[14] via 14 unchecked built[n++] stores (no capacity guard), and
 # ldac_rtp_create is called on paths that today return before its calloc.
 test-asan: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h tests/avdtp_fixtures.h \
 		tests/test_codec_golden.c src/codec/ldac_rtp.c src/codec/ldac_rtp.h $(LDAC_DIR)/inc/ldacBT.h \
 		tests/test_codec_vtable.c src/codec/a2dp_codec.h src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c \
 		tests/test_codec_aptx.c src/codec/aptx_rtp.c src/codec/aptx_rtp.h \
+		tests/test_avdtp_advertise.c \
 		tests/test_aptx_scale.c src/codec/aptx_scale.h \
 		tests/test_channel_retry.c $(LDAC_LIB) | $(BUILD)
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
@@ -294,6 +309,15 @@ test-asan: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h tests/
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
 		tests/test_codec_aptx.c src/codec/aptx_rtp.c -o $(BUILD)/test_codec_aptx_asan
 	./$(BUILD)/test_codec_aptx_asan
+	# The advertisement builder stores its element with unchecked out[n++] writes and a memcpy of the
+	# information bytes, and the harness then hands those same octets to avdtp_parse_codec, whose own
+	# read window is what a wrong length octet would over-run. The exact-capacity case is not here -
+	# tests/test_codec_golden_asan covers it, because avdtp_build_set_configuration now delegates
+	# its tail to this builder (spec 003 T5).
+	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
+		tests/test_avdtp_advertise.c src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c src/codec/ldac_rtp.c \
+		src/bluetooth/avdtp.c $(LDAC_LIB) -o $(BUILD)/test_avdtp_advertise_asan
+	./$(BUILD)/test_avdtp_advertise_asan
 	# The scale is inline arithmetic on a stack array, but the planar split in this test writes
 	# 2 * APTX_FRAME_SAMPLES words and UBSan is what turns a float-cast-overflow (a rounded value
 	# past the int32 domain) into a trap instead of a silent wrap. Still no libavcodec.
