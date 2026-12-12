@@ -30,29 +30,20 @@
 #include "aptx_rtp.h"
 
 // --- packet geometry ---------------------------------------------------------
-// Frames of aptX audio carried by one RTP packet. Plan D-B leaves the choice of N to an on-air
-// run (N = 1 is 268 B at 187.5 packets/s, N = 3 is 780 B at 62.5/s), and the order it fixes is
-// N = 1 first, so this build emits one frame per packet.
+// No geometry constant is defined here any more. Spec 003 T4 moved them to src/codec/aptx_rtp.h,
+// where they belong by plan D-I, and this adapter reads them from there: APTX_FRAMES_PER_PACKET (the
+// build knob), APTX_RTP_HEADER_BYTES (12; a knob of its own that gates the header octets
+// aptx_rtp_put() writes, so the adapter's pktbuf window and its pkt->data offset follow it),
+// APTX_PAYLOAD_HEADER_BYTES (0) and APTX_RTP_MAX_PACKET (12 + 0 + N*256). Defining APTX_ENC_* copies
+// of them here was T3's temporary bridge, and two owners of one constant is exactly what it was
+// borrowing against.
 //
-// The three names below are deliberately APTX_ENC_* rather than the APTX_RTP_* / APTX_FRAMES_PER_*
-// names plan D-I lists: those belong to src/codec/aptx_rtp.h, which is T4's file to extend (T4 adds
-// aptx_rtp_put and the byte-level golden). Defining them here as well, under the final names, would
-// put two owners on one constant; T4 moves them and this adapter starts calling aptx_rtp_put.
-#define APTX_ENC_FRAMES_PER_PACKET 1
-
-// Bytes of RTP header in front of the payload: 12, the fixed part of an RFC 3550 header. No
-// payload header in front of that: spec 003 T0 closed the question at H = 0, so the first byte
-// after the RTP header is the first byte of the first aptX frame.
+// The packet this adapter hands back is written by aptx_rtp_put() in src/codec/aptx_rtp.c, so the
+// octets are that file's decision too; this one only decides when to call it and what to put in the
+// payload.
 //
-// Separate and removable on purpose (plan D-I, the E9 annex): whether those 12 octets are actually
-// on the air for aptX classic over this sink is still unknown, and T4's run is what settles it.
-#define APTX_ENC_HEADER_BYTES 12
-
-// The largest packet encode() can return, and therefore the smallest out buffer a caller must
-// supply. Units: bytes. a2dp_codec_vtable.max_packet and min_media_mtu both carry this number -
-// the packet has to fit the media MTU whole (plan D-B).
-#define APTX_ENC_MAX_PACKET \
-    (APTX_ENC_HEADER_BYTES + APTX_ENC_FRAMES_PER_PACKET * APTX_FRAME_BYTES)
+// No APTX_ENC_* alias survives: a second name for the same number is how two owners come back, and
+// the only callers of these constants are this adapter and tests/test_aptx_encode.c.
 
 // The adapter's state. Everything in it is allocated in create() and released in destroy(), which
 // is what lets encode() be allocation-free (plan D-D, constitution Art. VI).
@@ -61,7 +52,7 @@ typedef struct aptx_enc {
     AVFrame *in;           // av_frame_alloc, never av_frame_get_buffer; data[] point at planar
     AVPacket *out;         // av_packet_alloc, re-used for every frame
     AVBufferRef *buf;      // ONE av_buffer_create over pktbuf; the hook refs it per packet
-    uint8_t *pktbuf;       // APTX_ENC_HEADER_BYTES + payload window + input padding
+    uint8_t *pktbuf;       // APTX_RTP_HEADER_BYTES + payload window + input padding
     size_t pktbuf_len;     // bytes in the allocation above, as handed to av_buffer_create
     size_t payload_len;    // bytes of encoded audio in one encoder frame, measured 1024
     int32_t *stage;        // interleaved s32, 2 * send_samples words
@@ -72,9 +63,9 @@ typedef struct aptx_enc {
     int fill;              // groups appended to stage since the last encoder frame was sent
     int held;              // frames of the current encoder packet not yet handed to a caller
     int slice;             // index of the next frame to hand over
-    int max_packet;        // APTX_ENC_MAX_PACKET, the gate encode() checks out_cap against
-    uint16_t seq;          // RTP sequence number, seeded like ldac_rtp.c:61
-    uint32_t timestamp;    // RTP timestamp in samples, seeded like ldac_rtp.c:62
+    int max_packet;        // APTX_RTP_MAX_PACKET, the gate encode() checks out_cap against
+    aptx_rtp_state rtp;    // RTP sequence and timestamp, seeded by aptx_rtp_seed(), advanced by the
+                           // aptx_rtp_put() call that emits each packet
 } aptx_enc;
 
 // The vtable instance. Declared here rather than in a2dp_codec.h because a2dp_codec.h is the

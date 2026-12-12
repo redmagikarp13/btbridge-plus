@@ -35,7 +35,11 @@
 // recycled AVBufferRef out of libavutil's pool (observed alternating between two pool slots), so
 // `pkt->buf == x->buf` is false even in the correct case. What is stable, and what
 // tests/test_aptx_encode.c pins, is that the reference points at our allocation: pkt->buf->data
-// == pktbuf, pkt->buf->size == pktbuf_len, and pkt->data == pktbuf + APTX_ENC_HEADER_BYTES.
+// == pktbuf, pkt->buf->size == pktbuf_len, and pkt->data == pktbuf + APTX_RTP_HEADER_BYTES.
+//
+// Since spec 003 T4 the RTP octets themselves are not this file's business: aptx_rtp_put() in
+// src/codec/aptx_rtp.c writes the header and advances the sequence and the timestamp, and the golden
+// in tests/test_codec_aptx.c pins those bytes one by one. What stays here is the FFmpeg half.
 
 #include "a2dp_codec_aptx.h"
 
@@ -49,10 +53,18 @@
 #include "aptx_scale.h"
 #include "avdtp.h"
 
-// Two geometry facts the rest of this file is written against. aptx_rtp.h's own static assert
-// covers the configuration octet; these cover the packet, so an edit to N or to the measured
-// byte-per-sample rate fails the build instead of producing short packets at run time.
-_Static_assert(APTX_ENC_FRAMES_PER_PACKET == 1,
+// Two geometry facts the rest of this file is written against. aptx_rtp.h's own static asserts
+// cover the configuration octet and the packet's shape; these cover the emission schedule, so an
+// edit to N or to the measured byte-per-sample rate fails the build instead of producing short
+// packets at run time.
+//
+// APTX_FRAMES_PER_PACKET is a build knob (aptx_rtp.h) and the PACKET tests are written to be
+// N-generic; this adapter is not. Its loop takes 256 samples per call, hands the encoder four groups
+// and hands back one group per call, which only works out when N divides groups_per_send (measured
+// 4) - N = 3 would leave a held count of 1 after a three-frame packet and read past the encoder
+// packet on the next call. Raising the knob therefore means changing this schedule and the 1:1
+// counts in tests/test_aptx_encode.c with it, and that is a deliberate later task, not a flag.
+_Static_assert(APTX_FRAMES_PER_PACKET == 1,
                "plan D-B fixes N = 1 for this build; the packet geometry and the 1:1 claim in "
                "tests/test_aptx_encode.c are written for that value");
 _Static_assert(APTX_FRAME_BYTES == APTX_FRAME_SAMPLES,
@@ -65,12 +77,11 @@ _Static_assert(APTX_FRAME_BYTES == APTX_FRAME_SAMPLES,
 _Static_assert(APTX_MAX_CONFIG_LEN <= A2DP_CODEC_MAX_CONFIG,
                "aptX information element exceeds A2DP_CODEC_MAX_CONFIG");
 
-// Payload type and the RTP shape follow src/codec/ldac_rtp.c:78-93, the only packetiser this repo
-// has today: version 2, no padding/extension/CSRC, sequence big-endian, timestamp in samples,
-// SSRC left at 1. aptX classic has no payload header at all (spec 003 T0: H = 0), so unlike LDAC
-// there is no byte counting frames between the header and the audio. Which octets go there is
-// pinned byte by byte by T4 (aptx packet golden), not by this file.
-#define APTX_ENC_RTP_PAYLOAD_TYPE 96
+// Payload type and the RTP shape are src/codec/aptx_rtp.c's aptx_rtp_put() now - version 2, no
+// padding/extension/CSRC, sequence big-endian, timestamp in samples, SSRC 1, and nothing between the
+// header and the audio (spec 003 T0: H = 0, so unlike LDAC's out[RTP_HEADER] frame-count octet at
+// src/codec/ldac_rtp.c:90 there is no byte here at all). The octets are pinned byte by byte by the
+// aptx packet golden in tests/test_codec_aptx.c; this file defines no RTP constant of its own.
 
 // The buffer create() allocated is released by this callback rather than by a free() in destroy(),
 // because after the last av_packet_unref this adapter does, libavcodec's internal packet may still
@@ -96,7 +107,7 @@ static int aptx_get_encode_buffer(AVCodecContext *s, AVPacket *pkt, int flags) {
     // A request larger than the window create() allocated is refused rather than satisfied by
     // allocating: encoding at a rate this build did not size for is an error, not a surprise.
     if ((size_t)pkt->size > x->payload_len) return AVERROR(ENOSPC);
-    pkt->data = x->pktbuf + APTX_ENC_HEADER_BYTES;
+    pkt->data = x->pktbuf + APTX_RTP_HEADER_BYTES;
     pkt->buf = av_buffer_ref(x->buf);
     if (!pkt->buf) return AVERROR(ENOMEM);
     return 0;
@@ -158,7 +169,7 @@ static a2dp_codec *aptx_create(int sample_rate, int quality, int media_mtu) {
     if (sample_rate != 48000 && sample_rate != 44100) return NULL;
     // The packet has to fit the media channel whole (plan D-B), which is why min_media_mtu equals
     // max_packet on this vtable.
-    if (media_mtu < APTX_ENC_MAX_PACKET) return NULL;
+    if (media_mtu < APTX_RTP_MAX_PACKET) return NULL;
 
     const AVCodec *cc = avcodec_find_encoder(AV_CODEC_ID_APTX);
     if (!cc) return NULL;
@@ -175,7 +186,7 @@ static a2dp_codec *aptx_create(int sample_rate, int quality, int media_mtu) {
         free(e);
         return NULL;
     }
-    x->max_packet = APTX_ENC_MAX_PACKET;
+    x->max_packet = APTX_RTP_MAX_PACKET;
     x->ctx = avcodec_alloc_context3(cc);
     x->in = av_frame_alloc();
     x->out = av_packet_alloc();
@@ -208,7 +219,7 @@ static a2dp_codec *aptx_create(int sample_rate, int quality, int media_mtu) {
     // the hook's contract requires after pkt->size. av_malloc rather than malloc because
     // libavcodec's buffer API owns the memory, and because it guarantees the alignment the
     // encoder's SIMD paths expect.
-    x->pktbuf_len = APTX_ENC_HEADER_BYTES + x->payload_len + AV_INPUT_BUFFER_PADDING_SIZE;
+    x->pktbuf_len = APTX_RTP_HEADER_BYTES + x->payload_len + AV_INPUT_BUFFER_PADDING_SIZE;
     x->pktbuf = av_malloc(x->pktbuf_len);
     if (!x->pktbuf) goto fail;
     x->buf = av_buffer_create(x->pktbuf, x->pktbuf_len, aptx_release_pktbuf, x, 0);
@@ -238,10 +249,10 @@ static a2dp_codec *aptx_create(int sample_rate, int quality, int media_mtu) {
     x->in->data[1] = (uint8_t *)(x->planar + x->send_samples);
     x->in->linesize[0] = x->in->linesize[1] = (int)(x->send_samples * (int)sizeof(int32_t));
 
-    // Seeded like ldac_rtp.c:61-62: a stream that starts at 0 is one a restarting source can be
-    // confused by, and neither number has to be predictable.
-    x->seq = (uint16_t)arc4random();
-    x->timestamp = arc4random();
+    // Seeded by the packetiser, which owns those two numbers: aptx_rtp_seed() applies the same policy
+    // as ldac_rtp.c:61-62 (a stream that starts at 0 is one a restarting source can be confused by,
+    // and neither number has to be predictable) so that aptX and LDAC streams start the same way.
+    aptx_rtp_seed(&x->rtp);
 
     e->impl = x;
     return e;
@@ -250,23 +261,6 @@ fail:
     aptx_release_state(x);
     free(e);
     return NULL;
-}
-
-// Writes the 12 octets of RTP header in front of a payload of APTX_FRAME_BYTES bytes. Sequence and
-// timestamp advance per EMITTED packet, not per encoder frame, because each packet carries one
-// frame: the timestamp unit is samples (a2dp_codec.h's contract for ldac_rtp.c's equivalent, and
-// spec 003 T4 pins these octets byte by byte).
-static void aptx_put_header(aptx_enc *x, uint8_t *out) {
-    out[0] = 0x80; // RTP version 2, no padding, no extension, no CSRC list
-    out[1] = APTX_ENC_RTP_PAYLOAD_TYPE;
-    out[2] = (uint8_t)(x->seq >> 8);
-    out[3] = (uint8_t)x->seq;
-    out[4] = (uint8_t)(x->timestamp >> 24);
-    out[5] = (uint8_t)(x->timestamp >> 16);
-    out[6] = (uint8_t)(x->timestamp >> 8);
-    out[7] = (uint8_t)x->timestamp;
-    memset(out + 8, 0, 3);
-    out[11] = 1; // SSRC, as ldac_rtp.c:90 leaves it
 }
 
 static int aptx_encode(a2dp_codec *e, const float *pcm, uint8_t *out, size_t out_cap) {
@@ -330,18 +324,20 @@ static int aptx_encode(a2dp_codec *e, const float *pcm, uint8_t *out, size_t out
     // "still buffering", and the loop stays 1:1 from here on.
     if (x->held == 0) return 0;
 
-    // 4. Emit one frame. The bytes come from the create()-time window the encoder wrote (see the
-    // structural pin in tests/test_aptx_encode.c); copying them into the caller's buffer is what
-    // lets one encoder frame become APTX_ENC_FRAMES_PER_PACKET-sized packets without a second
-    // staging buffer.
-    memcpy(out + APTX_ENC_HEADER_BYTES, x->out->data + (size_t)x->slice * APTX_FRAME_BYTES,
-           (size_t)APTX_ENC_FRAMES_PER_PACKET * APTX_FRAME_BYTES);
-    aptx_put_header(x, out);
-    x->slice += APTX_ENC_FRAMES_PER_PACKET;
-    x->held -= APTX_ENC_FRAMES_PER_PACKET;
-    x->seq++;
-    x->timestamp += APTX_FRAME_SAMPLES;
-    return x->max_packet;
+    // 4. Emit one packet. The frames come from the create()-time window the encoder wrote (see the
+    // structural pin in tests/test_aptx_encode.c), and aptx_rtp_put() copies them into the caller's
+    // buffer behind the RTP header and advances the sequence number and the timestamp: this file
+    // writes no RTP octet and holds no stream counter of its own, which is what keeps the packet
+    // layout owned by one function with one golden (tests/test_codec_aptx.c). The copy is also what
+    // lets one encoder frame become APTX_RTP_MAX_PACKET-sized packets without a second staging
+    // buffer.
+    int n = aptx_rtp_put(&x->rtp, x->out->data + (size_t)x->slice * APTX_FRAME_BYTES, out, out_cap);
+    // Unreachable given the out_cap gate at the top of this function and the pointers it checks -
+    // named anyway, because handing back a half-built packet would be worse than the -1 below.
+    if (n < 0) return -1;
+    x->slice += APTX_FRAMES_PER_PACKET;
+    x->held -= APTX_FRAMES_PER_PACKET;
+    return n;
 }
 
 static void aptx_destroy(a2dp_codec *e) {
@@ -352,17 +348,17 @@ static void aptx_destroy(a2dp_codec *e) {
 
 // The instance. .matches is the shared matcher rather than a shim with &a2dp_codec_aptx inside it
 // (plan D-9a), and every geometry number carries its source, as rule 01 requires: the two vendor
-// ids from src/bluetooth/avdtp.h:49-50, the frame numbers from aptx_rtp.h (measured against the
-// encoder, spec 003 E3), the configuration length from the same header, and the packet size from
-// a2dp_codec_aptx.h.
+// ids from src/bluetooth/avdtp.h:49-50, the frame numbers, the packet size and the MTU from
+// aptx_rtp.h (spec 003 T0 for H = 0, T4 for the octets themselves, measured against the encoder for
+// the frame: E3), and the configuration length from the same header.
 const a2dp_codec_vtable a2dp_codec_aptx = {
     .name = "aptX",                        // the string avdtp.c's a2dp_codec_name() builds
     .codec_type = A2DP_CODEC_VENDOR,       // avdtp.h:44
     .vendor_id = A2DP_VENDOR_APTX,         // avdtp.h:49, 0x0000004f
     .vendor_codec_id = A2DP_CODEC_APTX,    // avdtp.h:50, 0x0001
     .frames_per_call = APTX_FRAME_SAMPLES, // aptx_rtp.h, 256 samples per channel
-    .min_media_mtu = APTX_ENC_MAX_PACKET,  // plan D-B: the packet must fit whole
-    .max_packet = APTX_ENC_MAX_PACKET,     // 12 + 256 (H = 0, N = 1)
+    .min_media_mtu = APTX_RTP_MIN_MTU,     // aptx_rtp.h: plan D-B, the packet must fit whole
+    .max_packet = APTX_RTP_MAX_PACKET,     // aptx_rtp.h: 12 + 0 + 1*256 (H = 0, N = 1)
     .max_config_len = APTX_MAX_CONFIG_LEN, // aptx_rtp.h, one octet
     .matches = a2dp_codec_match_ids,
     .select_config = aptx_select_config, // delegates to aptx_config_select, with the I3 gate

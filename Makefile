@@ -246,7 +246,7 @@ test-aptx:
 	@./$(BUILD)/test_aptx_encode
 
 # Same suite under ASan/UBSan. Worth having precisely because encode() writes into a caller buffer
-# and into buffers of its own sized in create(): the store past APTX_ENC_MAX_PACKET, the planar
+# and into buffers of its own sized in create(): the store past APTX_RTP_MAX_PACKET, the planar
 # halves and the payload window are exactly what these sanitizers watch, and a "no allocation in
 # encode()" claim is only as good as the run that would notice one.
 test-aptx-asan:

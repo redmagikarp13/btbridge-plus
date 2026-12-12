@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// aptX classic configuration selection (spec 003 REQ-1, REQ-4, plan D-F). Pure logic: no
-// libavcodec, no allocation, no I/O, so `make test` runs it without FFmpeg installed.
+// aptX classic configuration selection and media packetiser (spec 003 T1/T4, REQ-1, REQ-3, REQ-4;
+// plan D-F, D-I, D-J). Pure logic: no libavcodec, no allocation, no I/O, so `make test` runs it
+// without FFmpeg installed.
 
 #include "aptx_rtp.h"
+
+#include <stdlib.h> // arc4random (Darwin declares it here; ldac_rtp.c uses the same seed source)
+#include <string.h> // memcpy, memset
 
 // The rate bit the aptX profile over A2DP defines for a sample rate, or 0 when it defines none.
 // Two rates only: 48 kHz and 44.1 kHz. The FFmpeg `aptx` encoder accepts 8000..48000 (spec 003
@@ -72,4 +76,72 @@ bool aptx_config_select(const a2dp_codec_caps *caps, int sample_rate, uint8_t *o
     // why is optional (a caller that does not care about the reason passes NULL).
     if (why) *why = reason;
     return reason == A2DP_REFUSE_NONE;
+}
+
+// --- media packet (spec 003 REQ-3, plan D-B/D-I/D-J) -------------------------
+
+// Where a stream starts. Same policy and the same source as src/codec/ldac_rtp.c:61-62, and for the
+// same reason: sequence numbers and timestamps that begin at 0 make a restarted stream indistinguishable
+// from a continued one, and neither field needs to be predictable to be useful. RFC 3550 leaves the
+// initial value unspecified ("chosen at random"), which is the licence for this rather than any
+// measurement of ours.
+void aptx_rtp_seed(aptx_rtp_state *st) {
+    if (!st) return; // no state to seed, and this is not a call worth crashing a pacing loop for
+    st->seq = (uint16_t)arc4random();
+    st->timestamp = arc4random();
+}
+
+// The RTP header octets, then the frames - and the header octets are gated on APTX_RTP_HEADER_BYTES
+// rather than written unconditionally, so the packet is exactly the shape that constant declares:
+// at the default 12 this is RFC 3550's fixed part followed by the frames at octet 12, and at 0 no
+// header octet is written at all and the frames start at out[0]. Without the gate a 0 build would
+// copy the payload to out[0] and then overwrite its first 12 octets with header bytes, i.e. destroy
+// audio while APTX_RTP_MAX_PACKET still claimed 256.
+// The 12-octet layout is the one src/codec/ldac_rtp.c:80-93 already writes for LDAC, with LDAC's
+// frame-count octet at out[RTP_HEADER] (ldac_rtp.c:90) removed: aptX classic has no codec header and
+// no counter in the payload, so octet 12 onward is audio.
+// Everything below cites the public file:line the value comes from (rule 01).
+int aptx_rtp_put(aptx_rtp_state *st, const uint8_t *payload, uint8_t *out, size_t out_cap) {
+    // Refuse before reading or writing anything, so a short buffer cannot produce a half packet and
+    // cannot move the stream position either. A caller that sized its buffer from
+    // APTX_RTP_MAX_PACKET (as every caller must) never lands here.
+    if (!st || !payload || !out || out_cap < (size_t)APTX_RTP_MAX_PACKET) return -1;
+
+    const size_t payload_bytes = (size_t)APTX_FRAMES_PER_PACKET * APTX_FRAME_BYTES;
+    // source: IETF draft-ietf-payload-rtp-aptx-05 section 5.2 - the coded samples go in contiguously.
+    // The copy offset is the constant, not a literal, so the payload starts where APTX_RTP_MAX_PACKET
+    // says it does: at APTX_RTP_HEADER_BYTES + APTX_PAYLOAD_HEADER_BYTES = 12 with the default
+    // header, and at out[0] when that knob is 0. Either way this copy is the whole of the payload.
+    memcpy(out + APTX_RTP_HEADER_BYTES + APTX_PAYLOAD_HEADER_BYTES, payload, payload_bytes);
+
+#if APTX_RTP_HEADER_BYTES > 0
+    out[0] = 0x80; // RFC 3550: V = 2, P = 0, X = 0, CC = 0. Same octet as ldac_rtp.c:80.
+    // source: AOSP system/bta/av/bta_av_aact.cc:2219 (`uint8_t m_pt = 0x60;`) for the number, and
+    // AOSP system/stack/a2dp/a2dp_vendor_aptx.cc:384 (useRtpHeaderMarkerBit() is false) for the top
+    // bit staying clear - so this octet IS the payload type, with no marker ORed into it.
+    out[1] = (uint8_t)APTX_RTP_PAYLOAD_TYPE;
+    // Sequence number, big-endian, one per packet. It is the only counter the packet has: the aptX
+    // payload carries none (AOSP a2dp_vendor_aptx.cc:304-308 discards frames_per_packet).
+    out[2] = (uint8_t)(st->seq >> 8);
+    out[3] = (uint8_t)st->seq;
+    // Timestamp, big-endian, in samples since the first frame of the stream.
+    // source: IETF draft-ietf-payload-rtp-aptx-05 section 5.1 ("the instant at which the first audio
+    // sample in the packet was sampled") with the clock of section 6.1 (equal to the sampling rate).
+    // Applying an RTP/IP document to A2DP is spec 003's labelled INFERRED step, and it is the same
+    // convention ldac_rtp.c:84-87 uses.
+    out[4] = (uint8_t)(st->timestamp >> 24);
+    out[5] = (uint8_t)(st->timestamp >> 16);
+    out[6] = (uint8_t)(st->timestamp >> 8);
+    out[7] = (uint8_t)st->timestamp;
+    // No CSRC (already promised by CC = 0 in octet 0) and a constant SSRC, exactly as
+    // src/codec/ldac_rtp.c:88-89 leaves these four octets.
+    memset(out + 8, 0, 3);
+    out[11] = 1; // SSRC
+#endif
+
+    // Advance for the next packet: +1 per packet, +samples per packet. Done only on the success
+    // path, because the refusal above must leave the stream position where the caller had it.
+    st->seq++;
+    st->timestamp += (uint32_t)APTX_FRAMES_PER_PACKET * APTX_FRAME_SAMPLES;
+    return APTX_RTP_MAX_PACKET;
 }

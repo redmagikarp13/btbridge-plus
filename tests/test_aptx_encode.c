@@ -399,9 +399,9 @@ static void check_capacity_gate(void) {
         expect_true("[E] encode() refuses a too-small out: instance needed first", 0);
         return;
     }
-    uint8_t out[APTX_ENC_MAX_PACKET + kSentinel];
+    uint8_t out[APTX_RTP_MAX_PACKET + kSentinel];
     memset(out, kSentinel, sizeof out);
-    int r = vt->encode(c, g_tone, out, APTX_ENC_MAX_PACKET - 1);
+    int r = vt->encode(c, g_tone, out, APTX_RTP_MAX_PACKET - 1);
     int untouched = 1;
     for (size_t i = 0; i < sizeof out; i++)
         if (out[i] != kSentinel) untouched = 0;
@@ -438,7 +438,7 @@ static void check_encode_loop(void) {
     long packets = 0, zeros = 0, errors = 0, wrong_len = 0, short_out = 0, late_zero = 0;
     int identity = 1;
     uintptr_t first_pktbuf = 0;
-    uint8_t out[APTX_ENC_MAX_PACKET + kSentinel];
+    uint8_t out[APTX_RTP_MAX_PACKET + kSentinel];
     float pcm[2 * APTX_FRAME_SAMPLES];
     for (size_t s = 0; s < 2 * APTX_FRAME_SAMPLES; s++) {
         pcm[s] = 0.25f * (float)sin(0.0007 * (double)s);
@@ -454,18 +454,18 @@ static void check_encode_loop(void) {
             if (packets) late_zero++;
         } else if (r > 0) {
             packets++;
-            if (r != APTX_ENC_MAX_PACKET) wrong_len++;
+            if (r != APTX_RTP_MAX_PACKET) wrong_len++;
             if (out[r] != kSentinel) short_out++; // wrote past the packet it reported
             // The structural pin. While the adapter holds an encoder packet, that packet's bytes
             // live inside the buffer create() allocated: the payload window starts at
-            // pktbuf + APTX_ENC_HEADER_BYTES, and the buffer reference the packet carries is our
+            // pktbuf + APTX_RTP_HEADER_BYTES, and the buffer reference the packet carries is our
             // allocation with the size create() gave it. libavutil may hand out a recycled
             // AVBufferRef object, so the proof is the data pointer and the length, not the object
             // address (see the header comment). Nothing here can be true if encode() allocated.
             if (x->out == NULL || x->out->buf == NULL || x->out->buf->size != x->pktbuf_len ||
                 x->out->buf->data != x->pktbuf ||
-                x->out->data != x->pktbuf + APTX_ENC_HEADER_BYTES ||
-                (size_t)r < APTX_ENC_HEADER_BYTES + APTX_FRAME_BYTES) {
+                x->out->data != x->pktbuf + APTX_RTP_HEADER_BYTES ||
+                (size_t)r < APTX_RTP_HEADER_BYTES + APTX_FRAME_BYTES) {
                 identity = 0;
             }
             if (!first_pktbuf) {
@@ -507,7 +507,7 @@ static void check_oracle(void) {
         expect_true("[E] oracle: instance needed", 0);
         return;
     }
-    uint8_t out[APTX_ENC_MAX_PACKET];
+    uint8_t out[APTX_RTP_MAX_PACKET];
     size_t groups = kOracleFrames / APTX_FRAME_SAMPLES;
     long emitted = 0, zeros = 0, errors = 0, badlen = 0;
     g_payload_len = 0;
@@ -515,7 +515,7 @@ static void check_oracle(void) {
         int r = vt->encode(c, g_tone + 2 * g * APTX_FRAME_SAMPLES, out, sizeof out);
         if (r == 0) {
             zeros++;
-        } else if (r == APTX_ENC_MAX_PACKET) {
+        } else if (r == APTX_RTP_MAX_PACKET) {
             emitted++;
             // The framing pin of REQ-7, in the strong form: every packet is exactly one frame of
             // payload, so the payload stream is a whole number of frames with no partial tail
@@ -525,7 +525,7 @@ static void check_oracle(void) {
                 badlen++;
                 break;
             }
-            memcpy(g_payload + g_payload_len, out + APTX_ENC_HEADER_BYTES, APTX_FRAME_BYTES);
+            memcpy(g_payload + g_payload_len, out + APTX_RTP_HEADER_BYTES, APTX_FRAME_BYTES);
             g_payload_len += APTX_FRAME_BYTES;
         } else {
             errors++;
@@ -580,8 +580,8 @@ static void check_oracle(void) {
     if (ci) {
         for (size_t g = 0; g < kImpulseGroups; g++) {
             int r = vt->encode(ci, g_impulse + 2 * g * APTX_FRAME_SAMPLES, out, sizeof out);
-            if (r == APTX_ENC_MAX_PACKET && imp_len + APTX_FRAME_BYTES <= sizeof g_payload) {
-                memcpy(g_payload + imp_len, out + APTX_ENC_HEADER_BYTES, APTX_FRAME_BYTES);
+            if (r == APTX_RTP_MAX_PACKET && imp_len + APTX_FRAME_BYTES <= sizeof g_payload) {
+                memcpy(g_payload + imp_len, out + APTX_RTP_HEADER_BYTES, APTX_FRAME_BYTES);
                 imp_len += APTX_FRAME_BYTES;
             }
         }
