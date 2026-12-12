@@ -13,6 +13,22 @@ CC = clang
 MIN_MACOS = 14.2
 CONFIG ?= release
 TEST_HOOKS ?= 0
+# aptX classic frames per packet (spec 003 plan D-B gate): 1 (268 B, 187.5 pkt/s) or 3 (780 B,
+# 62.5 pkt/s). Build-global for every FFmpeg-bound aptX target: the -DAPTX_FRAMES_PER_PACKET line
+# below goes to the tone and to both test-aptx recipes, each of which compiles the packetiser, the
+# adapter and the test in one command, so no target can test an N other than the one it was asked
+# for (spec 003 T6 quality review, R2: a knob the tests ignored made `make test-aptx APTX_N=3`
+# green while testing N = 1). Threading the flag is half of it: a command-line knob is no prerequisite,
+# so the test-aptx recipes also rebuild unconditionally or a warm tree still runs the previous N (see the
+# note above test-aptx). The adapter still asserts N == 1 (a2dp_codec_aptx.c:67), so any other
+# value is a compile-time refusal everywhere it is linked until its emission schedule is generalized
+# - a separate task, not a flag. `make test`'s FFmpeg-free targets (the packetiser suite included)
+# do not take the knob; run that one directly with -D for an N = 3 packetiser exercise.
+APTX_N ?= 1
+# The knob as a compiler flag, and only when it departs from the in-header default: at APTX_N = 1
+# (the default) this is empty, so the default compile lines stay byte-identical to the pre-knob ones
+# rather than carrying a -D that duplicates aptx_rtp.h's fallback define.
+APTX_N_FLAG = $(if $(filter 1,$(APTX_N)),,-DAPTX_FRAMES_PER_PACKET=$(APTX_N))
 
 BUILD = build/$(CONFIG)
 APP = $(BUILD)/BTBridge.app
@@ -73,6 +89,23 @@ FFMPEG_CFLAGS := $(if $(PKG_CONFIG),$(shell $(PKG_CONFIG) --cflags libavcodec li
 FFMPEG_LIBS   := $(if $(PKG_CONFIG),$(shell $(PKG_CONFIG) --libs libavcodec libavutil))
 HAVE_FFMPEG   := $(if $(filter yes,$(FFMPEG_OK)),1,0)
 
+# What $(BUILD)/tone gains for the aptX route, and only when FFmpeg was found (spec 003 plan D-C').
+# With libavcodec present the tone links the adapter plus the pure packetiser (aptx_rtp.c stays out of
+# $(APTX_CODEC) so test_aptx_encode, which adds it by hand, does not compile it twice) and gets
+# -DBTBRIDGE_HAVE_APTX=1 plus the shared -DAPTX_FRAMES_PER_PACKET knob. Without it all three lists are
+# empty: the tone still builds LDAC-only, no aptX path is compiled in, and codec=aptx fails at runtime
+# naming pkg-config. The $(APP)/$(CODEC) recipe is untouched, so the product binary still links no
+# libavcodec (otool -L is the guard).
+ifeq ($(HAVE_FFMPEG),1)
+TONE_APTX_SRCS  = $(APTX_CODEC) src/codec/aptx_rtp.c
+TONE_APTX_CFLAGS = $(FFMPEG_CFLAGS) -DBTBRIDGE_HAVE_APTX=1 -DAPTX_FRAMES_PER_PACKET=$(APTX_N)
+TONE_APTX_LIBS  = $(FFMPEG_LIBS)
+else
+TONE_APTX_SRCS   =
+TONE_APTX_CFLAGS =
+TONE_APTX_LIBS   =
+endif
+
 INCLUDES = -Isrc/bluetooth -Isrc/audio -Isrc/codec -Isrc/engine -I$(LDAC_DIR)/inc
 
 BLUETOOTH = src/bluetooth/ClassicSession.m src/bluetooth/A2DPLink.m src/bluetooth/avdtp.c
@@ -129,8 +162,8 @@ $(BUILD)/caps: tools/caps.m src/bluetooth/ClassicSession.m src/bluetooth/avdtp.c
 		-o $@ $(LDFLAGS) $(FRAMEWORKS)
 	$(STRIP) $@
 
-$(BUILD)/tone: tools/tone.m $(BLUETOOTH) $(CODEC) $(HEADERS) $(LDAC_LIB) | $(BUILD)
-	$(CC) $(OBJCFLAGS) $(INCLUDES) tools/tone.m $(BLUETOOTH) $(CODEC) $(LDAC_LIB) -o $@ $(LDFLAGS) $(FRAMEWORKS)
+$(BUILD)/tone: tools/tone.m $(BLUETOOTH) $(CODEC) $(HEADERS) $(LDAC_LIB) $(TONE_APTX_SRCS) | $(BUILD)
+	$(CC) $(OBJCFLAGS) $(INCLUDES) $(TONE_APTX_CFLAGS) tools/tone.m $(BLUETOOTH) $(CODEC) $(TONE_APTX_SRCS) $(LDAC_LIB) -o $@ $(LDFLAGS) $(FRAMEWORKS) $(TONE_APTX_LIBS)
 	$(STRIP) $@
 
 $(BUILD)/reconnect: tools/reconnect.m | $(BUILD)
@@ -208,7 +241,7 @@ $(BUILD)/test_aptx_scale: tests/test_aptx_scale.c src/codec/aptx_scale.h src/cod
 $(BUILD)/test_aptx_encode: tests/test_aptx_encode.c $(APTX_CODEC) src/codec/aptx_rtp.c \
 		src/codec/a2dp_codec_aptx.h src/codec/aptx_rtp.h src/codec/aptx_scale.h \
 		src/codec/a2dp_codec.h src/codec/a2dp_codec.c src/bluetooth/avdtp.h | $(BUILD)
-	$(CC) $(CFLAGS) $(INCLUDES) $(FFMPEG_CFLAGS) tests/test_aptx_encode.c $(APTX_CODEC) \
+	$(CC) $(CFLAGS) $(INCLUDES) $(FFMPEG_CFLAGS) $(APTX_N_FLAG) tests/test_aptx_encode.c $(APTX_CODEC) \
 		src/codec/a2dp_codec.c src/codec/aptx_rtp.c -o $@ $(LDFLAGS) $(FFMPEG_LIBS)
 
 # Retry policy for the media-channel open (spec 008 REQ-2). Links avdtp.c for
@@ -251,11 +284,24 @@ test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden $(BUILD)/test_codec_vtable 
 # everyone without Homebrew; and a recipe that printed "skipped" and exited 0 would turn an absent
 # dependency into a green harness, which Art. VI forbids (a test suite that silently skips is worse
 # than one that breaks). Message text is fixed so CI greps for it.
+#
+# The rm -f is what makes APTX_N trustworthy in a warm tree. The knob reaches this build on the command
+# line only, so it is not a prerequisite of $(BUILD)/test_aptx_encode and make cannot notice it: without
+# the removal, `make test-aptx` (N = 1) followed by `make test-aptx APTX_N=3` answers "is up to date.",
+# runs the cached N = 1 binary and prints SNR 67.16 dB as though the knob had been honoured. Passing the
+# flag into the compile line (T6 quality review, R2) fixed the cold tree only; a green N = 3 run in a
+# warm one is the stale-artifact false green this repo has already paid for once, and the assertions
+# cannot tell you the binary predates the flag. The rebuild costs about a second (measured: 1.15 s wall)
+# and this target runs a handful of times, so reliability beats incrementality here - `make test`,
+# `make tools` and the app stay incremental. Deleting first also means a refused compile leaves no
+# older binary behind to run: the next direct ./test_aptx_encode then fails loudly instead of measuring
+# the previous N.
 test-aptx:
 	@if [ "$(HAVE_FFMPEG)" != "1" ]; then \
 		echo 'FAIL: libavcodec not found — install ffmpeg (pkg-config libavcodec)'; \
 		exit 1; \
 	fi
+	rm -f $(BUILD)/test_aptx_encode
 	@$(MAKE) --no-print-directory $(BUILD)/test_aptx_encode
 	@./$(BUILD)/test_aptx_encode
 
@@ -263,13 +309,18 @@ test-aptx:
 # and into buffers of its own sized in create(): the store past APTX_RTP_MAX_PACKET, the planar
 # halves and the payload window are exactly what these sanitizers watch, and a "no allocation in
 # encode()" claim is only as good as the run that would notice one.
+#
+# No rm -f needed here, unlike test-aptx: this recipe calls the compiler itself rather than delegating
+# to a file target, so nothing can report "is up to date." and the binary cannot predate the APTX_N on
+# the command line. Keep it that way if you edit it - turning it into a prerequisite would reintroduce
+# the warm-tree trap the removal above exists to close.
 test-aptx-asan:
 	@if [ "$(HAVE_FFMPEG)" != "1" ]; then \
 		echo 'FAIL: libavcodec not found — install ffmpeg (pkg-config libavcodec)'; \
 		exit 1; \
 	fi
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
-		$(FFMPEG_CFLAGS) tests/test_aptx_encode.c $(APTX_CODEC) src/codec/a2dp_codec.c \
+		$(FFMPEG_CFLAGS) $(APTX_N_FLAG) tests/test_aptx_encode.c $(APTX_CODEC) src/codec/a2dp_codec.c \
 		src/codec/aptx_rtp.c -o $(BUILD)/test_aptx_encode_asan $(FFMPEG_LIBS)
 	./$(BUILD)/test_aptx_encode_asan
 

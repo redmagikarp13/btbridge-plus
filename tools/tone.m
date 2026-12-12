@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// tone: take over the headphones, play a 440 Hz sine over LDAC, then hand them back.
-// A minimal end-to-end check of the Bluetooth side without system audio capture.
+// tone: take over the headphones, play a 440 Hz sine over a chosen codec (LDAC or aptX classic),
+// then hand them back. A minimal end-to-end check of the Bluetooth side without system audio capture.
 //
-//   tone <aa:bb:cc:dd:ee:ff> [seconds=5] [rate=48000] [quality 0=HQ 1=SQ 2=MQ]
+//   tone <aa:bb:cc:dd:ee:ff> [seconds=5] [rate=48000] [quality 0=HQ 1=SQ 2=MQ] [codec ldac|aptx]
+//
+// Spec 003 (D-A) makes this the aptX validation route: the codec, the packet geometry and the keepalive
+// dither all come from the codec vtable rather than being hard-wired to LDAC. Without the fifth
+// argument the LDAC path is byte-identical to what this tool always did.
 
 #import <Foundation/Foundation.h>
 
@@ -11,13 +15,50 @@
 #include <math.h>
 #include <stdlib.h>
 #include <poll.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
 #import "A2DPLink.h"
 #import "ClassicSession.h"
-#include "ldac_rtp.h"
+#include "a2dp_codec.h"
+
+// The aptX adapter drags in <libavcodec/*>, so it is compiled only into a tone that linked FFmpeg
+// (spec 003 plan D-C': a machine without pkg-config libavcodec still builds this tool, LDAC-only).
+#ifdef BTBRIDGE_HAVE_APTX
+#include "a2dp_codec_aptx.h"
+#endif
+
+// Largest frames_per_call any codec this tool can select consumes per encode(): LDAC 128
+// (src/codec/ldac_rtp.h:21) and aptX classic 256 (src/codec/aptx_rtp.h:31). The PCM staging buffer is
+// sized for the wider of the two so one array serves every codec without a per-codec literal.
+#define TONE_MAX_FRAMES 256
+
+// Keepalive dither, copied verbatim from src/engine/BridgeEngine.m:39-53 with the same amplitude
+// constant (BridgeEngine.m:37). Spec 003 D-A requires the aptX validation route to exercise the same
+// lever that today keeps the LDAC sink awake, and D-I forbids touching BridgeEngine.m in this spec, so
+// the tone carries its own copy of the exact TPDF/xorshift routine rather than a shared TU. Same
+// state transition, same scaling: two uniform u16 draws summed into a triangular distribution, scaled
+// by kSilenceDitherAmplitude, added only where the engine adds it - digital silence. The xorshift
+// constants and the 0x9e3779b9 seed are copied, not re-derived (source: BridgeEngine.m:40-50).
+static const float kSilenceDitherAmplitude = 3.0e-5f;
+
+static void applySilenceKeepaliveDither(float *pcm, int sampleCount, uint32_t *rngState) {
+    uint32_t s = *rngState ? *rngState : 0x9e3779b9u;
+    for (int i = 0; i < sampleCount; i++) {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        float u1 = (float)(s & 0xffffu) * (1.0f / 65536.0f);
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        float u2 = (float)(s & 0xffffu) * (1.0f / 65536.0f);
+        pcm[i] += (u1 - u2) * kSilenceDitherAmplitude;
+    }
+    *rngState = s;
+}
 
 static double now(void) {
     struct timespec ts;
@@ -25,18 +66,34 @@ static double now(void) {
     return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
-// Streams the tone until `seconds` pass or the headphones end the stream.
+// Streams the tone until `seconds` pass or the headphones end the stream, driving every codec through
+// the vtable: encode() hands back one media packet per call (or 0 while a codec primes, or -1 to stop),
+// and the write spacing comes from the codec's own geometry rather than from a byte of the packet we
+// just built (spec 003 D-H).
 //
-// Two properties matter and neither was true before: the socket is non-blocking with a stall
-// deadline, so a wedged sink becomes a named error instead of a hang; and audio is produced at
-// real time but never dropped when a write is late -- we keep catching up (bounded by `maxLead`,
-// so a long stall cannot turn into an unbounded backlog). The sink appears to need real-time
-// pacing to decode, so bursting faster than real time is not an option.
-static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
-    float pcm[LDAC_RTP_FRAMES * 2];
-    // Bigger than LDAC_RTP_MAX_PACKET on purpose: BTBRIDGE_PAD_TO_MTU can pad a packet up to the
-    // channel's outMTU (895 measured), which libldac's own 679 cap never reaches on its own.
+// Two properties matter and neither was true before: the socket is non-blocking with a stall deadline,
+// so a wedged sink becomes a named error instead of a hang; and audio is produced at real time but
+// never dropped when a write is late -- we keep catching up (bounded by `maxLead`, so a long stall
+// cannot turn into an unbounded backlog). The sink appears to need real-time pacing to decode, so
+// bursting faster than real time is not an option.
+static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec *e, int rate, double seconds) {
+    float pcm[2 * TONE_MAX_FRAMES];
+    // Sized to hold the padding path, not just one codec's cap: BTBRIDGE_PAD_TO_MTU can pad an LDAC
+    // packet up to the channel's outMTU (895 measured), which libldac's own 679-byte cap never reaches
+    // on its own, and the aptX classic packet is smaller still (268 at N=1, 780 at N=3 --
+    // src/codec/aptx_rtp.h:171-173). One fixed 1024-byte buffer serves both, and the codec's own
+    // max_packet is checked below so a future, wider codec fails loudly instead of overrunning.
     uint8_t pkt[1024];
+    if ((size_t)codec->max_packet > sizeof pkt) {
+        fprintf(stderr, "FAIL: %s max_packet %d exceeds the tone's %zu-byte buffer\n",
+                codec->name, codec->max_packet, sizeof pkt);
+        return NO;
+    }
+    if (codec->frames_per_call > TONE_MAX_FRAMES) {
+        fprintf(stderr, "FAIL: %s frames_per_call %d exceeds TONE_MAX_FRAMES %d\n",
+                codec->name, codec->frames_per_call, TONE_MAX_FRAMES);
+        return NO;
+    }
     int fd = link.mediaFd;
     if (fd < 0 || fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) < 0) {
         fprintf(stderr, "FAIL: could not make the media socket non-blocking\n");
@@ -70,6 +127,15 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
     const double stallLimit = 2.0;  // seconds without progress before we call it a stall
     double minNextWrite = 0;
 
+    // Does this codec report a per-packet frame count in the packet, or is the span a fixed constant?
+    // LDAC writes one at pkt[12] (src/codec/ldac_rtp.c:90); aptX classic has no payload header and no
+    // count octet (src/codec/aptx_rtp.h:100-109), so its byte 12 is the first RTP octet -- reading it
+    // would make the pace depend on frame content, which is the E23 defect D-H exists to prevent. The
+    // flag only exists where the aptX adapter was compiled in; without FFmpeg the only codec is LDAC.
+#ifdef BTBRIDGE_HAVE_APTX
+    int isAptx = (codec == &a2dp_codec_aptx);
+#endif
+
     double phase = 0, phaseR = 0, step = 2 * M_PI * 440 / rate;
     const int split = getenv("TONE_SPLIT") != NULL;
     // TONE_PCM=<file> streams real audio instead of a synthesized sine: raw interleaved float32LE
@@ -87,6 +153,8 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
         printf("streaming real audio from %s (f32le interleaved stereo, %d Hz)\n", pcmpath, rate);
     }
     long framesSent = 0, packets = 0, bytes = 0, eagains = 0, drainedLate = 0;
+    long blocksTotal = 0;  // sum of the per-packet frame-block count, for the geometry-derived summary
+    uint32_t ditherState = 0;
     double worstStall = 0, drainWait = 0, t0 = now();
     while (now() - t0 < seconds && !link.interrupted) {
         double due = (now() - t0 + lead) * rate;
@@ -97,14 +165,14 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
             if (pcmf) {
                 // One block of real audio, looping at end of file so a run longer than the clip still
                 // shows whether the sink keeps playing rather than starting and going quiet.
-                size_t want = (size_t)LDAC_RTP_FRAMES * 2, got = fread(pcm, sizeof *pcm, want, pcmf);
+                size_t want = (size_t)codec->frames_per_call * 2, got = fread(pcm, sizeof *pcm, want, pcmf);
                 if (got < want) {
                     rewind(pcmf);
                     got += fread(pcm + got, sizeof *pcm, want - got, pcmf);
                 }
                 while (got < want) pcm[got++] = 0.f; // a clip shorter than one block: pad silence
             } else {
-                for (int i = 0; i < LDAC_RTP_FRAMES; i++) {
+                for (int i = 0; i < codec->frames_per_call; i++) {
                     float vl = 0.2f * (float)sin(phase);
                     phase += step;
                     // TONE_SPLIT puts a different pitch in each channel (440 Hz left, 880 Hz right) so
@@ -120,10 +188,17 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
                     }
                 }
             }
-            framesSent += LDAC_RTP_FRAMES;
-            int n = ldac_rtp_encode(enc, pcm, pkt);
-            if (n < 0) { fprintf(stderr, "FAIL: LDAC encoder error\n"); return NO; }
-            if (n == 0) continue;
+            // The same keepalive lever the engine runs: a block whose peak is digital silence gets the
+            // TPDF dither so a sink does not stall on byte-identical zero frames (BridgeEngine.m:408).
+            // The synthesized sine is never silent (peak ~0.2), so the default run is untouched; this
+            // only fires on genuinely silent blocks, e.g. a TONE_PCM tail padded with zeros.
+            float peak = 0;
+            for (int i = 0; i < 2 * codec->frames_per_call; i++) peak = fmaxf(peak, fabsf(pcm[i]));
+            if (peak < 1e-6f) applySilenceKeepaliveDither(pcm, 2 * codec->frames_per_call, &ditherState);
+            framesSent += codec->frames_per_call;
+            int n = codec->encode(e, pcm, pkt, sizeof pkt);
+            if (n < 0) { fprintf(stderr, "FAIL: %s encoder error\n", codec->name); return NO; }
+            if (n == 0) continue;  // still buffering (aptX primes for its first frames): not an error
 
             // Measurement gate, off by default. The media fd is a SOCK_STREAM, so bluetoothd -- not
             // us -- decides where the L2CAP SDUs are cut. A write of exactly outMTU bytes becomes
@@ -167,6 +242,18 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
             packets++;
             bytes += (long)toWrite;
 
+            // Frames this packet carries, in units of one encode() call's worth. LDAC reads its own
+            // frame-count octet; aptX uses the fixed APTX_FRAMES_PER_PACKET the packetiser was built
+            // with, so the spacing never depends on payload content (spec 003 D-H, E23).
+            int blocks;
+#ifdef BTBRIDGE_HAVE_APTX
+            blocks = isAptx ? APTX_FRAMES_PER_PACKET : (pkt[12] & 0x0f);
+#else
+            blocks = pkt[12] & 0x0f;
+#endif
+            if (blocks < 1) blocks = 1;
+            blocksTotal += blocks;
+
             // One media packet per L2CAP SDU: wait for bluetoothd to drain the send queue before
             // the next write. Two RTP packets in the queue at once get re-cut into a single SDU,
             // and a sink that expects one packet per SDU loses frame sync (plays, then gives up).
@@ -182,9 +269,7 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
             }
             drainWait += now() - drainStart;
             if (noBurst) {
-                int nf = pkt[12] & 0x0f;
-                if (nf < 1) nf = 1;
-                minNextWrite = now() + 0.85 * ((double)nf * LDAC_RTP_FRAMES / rate);
+                minNextWrite = now() + 0.85 * ((double)blocks * codec->frames_per_call / rate);
             }
         }
         usleep(noBurst ? 500 : 1000);
@@ -195,7 +280,14 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
            packets, elapsed, packets / elapsed, bytes * 8 / 1000.0 / elapsed, eagains, worstStall * 1000,
            link.interrupted ? " (headphones ended the stream)" : "");
     printf("drained between packets: %.2f s total, %ld times we gave up waiting (200 ms)\n", drainWait, drainedLate);
-    printf("real time at this geometry is ~62.5 pkt/s at MQ (187.5 applies to HQ)\n");
+    // The reference real-time rate for the geometry we just ran, derived from the same constants the
+    // pacing used instead of a hard-coded figure: packets per second is the sample rate divided by the
+    // average frames per packet (frames_per_call * blocks). LDAC varies with bitrate (its octet moves),
+    // aptX classic is fixed -- for it this lands on 187.5 pkt/s at N=1 and 62.5 at N=3 (spec 003 D-B).
+    double avgFramesPerPkt = packets > 0 ? (double)blocksTotal * codec->frames_per_call / packets
+                                         : (double)codec->frames_per_call;
+    printf("real time at this geometry is ~%.1f pkt/s (avg %.0f frames/packet, %s)\n",
+           rate / avgFramesPerPkt, avgFramesPerPkt, codec->name);
     if (split) printf("TONE_SPLIT: 440 Hz in the left channel, 880 Hz in the right\n");
     return !link.interrupted;
 }
@@ -203,12 +295,36 @@ static BOOL playTone(A2DPLink *link, ldac_rtp *enc, int rate, double seconds) {
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc < 2) {
-            fprintf(stderr, "usage: %s <aa:bb:cc:dd:ee:ff> [seconds] [rate] [quality 0-2]\n", argv[0]);
+            fprintf(stderr, "usage: %s <aa:bb:cc:dd:ee:ff> [seconds] [rate] [quality 0-2] [codec ldac|aptx]\n", argv[0]);
             return 2;
         }
         double seconds = argc > 2 ? atof(argv[2]) : 5;
         int rate = argc > 3 ? atoi(argv[3]) : 48000;
         int quality = argc > 4 ? atoi(argv[4]) : 0;
+
+        // Fifth argument selects the codec vtable; the default is LDAC so the tool behaves exactly as it
+        // did before this argument existed (spec 003 REQ-5). Checked before any Bluetooth side effect so
+        // an unsupported choice fails without taking over the headphones.
+        const char *codecName = argc > 5 ? argv[5] : "ldac";
+        const a2dp_codec_vtable *codec;
+        if (strcmp(codecName, "ldac") == 0) {
+            codec = &a2dp_codec_ldac;
+        } else if (strcmp(codecName, "aptx") == 0) {
+#ifdef BTBRIDGE_HAVE_APTX
+            codec = &a2dp_codec_aptx;
+            // aptX classic has no quality knob: it is fixed-rate at 384 kbps (spec 003 E3).
+            printf("aptX classic is CBR 384 kbps; the quality argument is ignored\n");
+#else
+            // Explicit failure, never a silent fall back to LDAC (spec 003 D-C'). Names the missing tool
+            // so the operator knows what to install rather than guessing why aptX is unavailable.
+            fprintf(stderr, "FAIL: codec=aptx needs libavcodec, but this tone was built without it "
+                            "(pkg-config libavcodec libavutil not found -- install ffmpeg)\n");
+            return 1;
+#endif
+        } else {
+            fprintf(stderr, "usage: %s <aa:bb:cc:dd:ee:ff> [seconds] [rate] [quality 0-2] [codec ldac|aptx]\n", argv[0]);
+            return 2;
+        }
 
         NSError *err;
         ClassicSession *s = [[ClassicSession alloc] initWithName:@"btbridge.tone" error:&err];
@@ -220,20 +336,20 @@ int main(int argc, const char *argv[]) {
 
         // From here on the headphones may be ours, so every path ends with a handback.
         BOOL ok = NO;
-        ldac_rtp *enc = NULL;
+        a2dp_codec *e = NULL;
         L2CAPChannel *sig = [s takeOverAVDTP:dev error:&err];
         A2DPLink *link = sig ? [[A2DPLink alloc] initWithDevice:dev signaling:sig] : nil;
         link.signalingOwner = s; // only used with BTBRIDGE_MEDIA_SAME_SESSION=1
-        if (link && [link startLDACAtRate:rate error:&err]) {
-            printf("streaming LDAC %d Hz, quality %d, media MTU %u\n", rate, quality, link.mediaMTU);
-            enc = ldac_rtp_create(rate, quality, link.mediaMTU);
-            if (enc) ok = playTone(link, enc, rate, seconds);
-            else fprintf(stderr, "FAIL: couldn't set up the LDAC encoder\n");
+        if (link && [link startWithCodec:codec atRate:rate error:&err]) {
+            printf("streaming %s %d Hz, quality %d, media MTU %u\n", codec->name, rate, quality, link.mediaMTU);
+            e = codec->create(rate, quality, link.mediaMTU);
+            if (e) ok = playTone(link, codec, e, rate, seconds);
+            else fprintf(stderr, "FAIL: couldn't set up the %s encoder\n", codec->name);
         } else {
             fprintf(stderr, "FAIL: %s\n", err.localizedDescription.UTF8String);
         }
 
-        ldac_rtp_free(enc);
+        codec->destroy(e);
         [link stop]; // joins the signaling thread: after this the probe lines are final
         for (NSString *p in link.sinkProbe) printf("sink probe: %s\n", p.UTF8String);
         [s closeChannelTo:dev psm:kPSMAVDTP];
