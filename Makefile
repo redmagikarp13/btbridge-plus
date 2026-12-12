@@ -5,6 +5,7 @@
 #   make CONFIG=debug   build build/debug/BTBridge.app (-O0, debug info, dSYM)
 #   make tools          build the developer tools (caps, tone, reconnect)
 #   make test           run the unit tests (test-asan: with sanitizers)
+#   make test-aptx      run the aptX encoder adapter suite; the only target that needs libavcodec
 #   make install        copy the release app to /Applications
 #   make TEST_HOOKS=1   compile in the --autostart/--duration/--stats test hooks
 
@@ -51,6 +52,27 @@ LDAC_LIB = $(BUILD)/libldac.a
 # libldac (AOSP, Apache-2.0) is built as-is, with its own warnings silenced.
 LDAC_CFLAGS = -w $(OPT) $(PREFIX_MAP) -mmacosx-version-min=$(MIN_MACOS) -I$(LDAC_DIR)/inc
 
+# libavcodec discovery for the aptX classic adapter (spec 003 plan D-C). Homebrew installs
+# pkg-config and the FFmpeg .pc files together, so pkg-config is the only discovery mechanism:
+# no Homebrew prefix spelled out here, no $(HOME)/... path, no vendored .a and no -all_load.
+# Measured on this machine (spec 003 E1/E14): pkg-config 2.x at the front of PATH, libavcodec
+# 63.1.101 and libavutil 61.1.101 from the Homebrew ffmpeg 9.0.1 formula.
+#
+# Absence must not be a parse-time error. $(error ...) in this file would break every target,
+# including plain `make` and `make test`, for anyone without FFmpeg - a worse failure than the
+# one it prevents (plan D-C). So these four variables only *record* what was found, and each aptX
+# target that needs them checks HAVE_FFMPEG in its own recipe and exits 1 with a message naming
+# pkg-config. A contributor without FFmpeg keeps a working build and loses exactly one target.
+# pkg-config is looked up by name once, and every use of it is guarded by that lookup: calling a
+# tool that is not installed would print "pkg-config: Command not found" three times at parse time
+# before the target's own message, and a build whose failure output is mostly noise is a build
+# nobody reads. Same information, one line.
+PKG_CONFIG    := $(shell command -v pkg-config 2>/dev/null)
+FFMPEG_OK     := $(if $(PKG_CONFIG),$(shell $(PKG_CONFIG) --exists libavcodec libavutil && echo yes))
+FFMPEG_CFLAGS := $(if $(PKG_CONFIG),$(shell $(PKG_CONFIG) --cflags libavcodec libavutil))
+FFMPEG_LIBS   := $(if $(PKG_CONFIG),$(shell $(PKG_CONFIG) --libs libavcodec libavutil))
+HAVE_FFMPEG   := $(if $(filter yes,$(FFMPEG_OK)),1,0)
+
 INCLUDES = -Isrc/bluetooth -Isrc/audio -Isrc/codec -Isrc/engine -I$(LDAC_DIR)/inc
 
 BLUETOOTH = src/bluetooth/ClassicSession.m src/bluetooth/A2DPLink.m src/bluetooth/avdtp.c
@@ -60,6 +82,12 @@ AUDIO = src/audio/SystemAudioTap.m src/audio/AudioDevices.m
 # Check the link with `make -s CONFIG=debug tools` and `nm` on the debug binaries - the release
 # build is stripped, so nm reports nothing there either way.
 CODEC = src/codec/ldac_rtp.c src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c
+# The aptX classic encoder adapter. Its own variable, and deliberately NOT added to $(CODEC)
+# above: $(CODEC) feeds $(APP) and $(BUILD)/tone, so a single line there would make the product
+# binary require Homebrew (spec 003 plan D-C', ADR-0008 not yet in force). Only targets that link
+# $(FFMPEG_LIBS) may link $(APTX_CODEC), and $(APP) never does - `otool -L` on the app is the
+# guard for that. T6 is the task that wires the adapter into a tool, behind HAVE_FFMPEG.
+APTX_CODEC = src/codec/a2dp_codec_aptx.c
 ENGINE = src/engine/BridgeEngine.m
 APP_SRCS = app/main.m app/AppDelegate.m
 HEADERS = $(wildcard src/*/*.h app/*.h)
@@ -157,6 +185,19 @@ $(BUILD)/test_aptx_scale: tests/test_aptx_scale.c src/codec/aptx_scale.h src/cod
 		src/codec/a2dp_codec.h | $(BUILD)
 	$(CC) $(CFLAGS) $(INCLUDES) tests/test_aptx_scale.c -o $@ $(LDFLAGS)
 
+# The encoder adapter, and with it the only test binary in this repo that links libavcodec
+# (spec 003 plan D-D/D-E, REQ-7). This is the target plan D-C' exists for: it is deliberately NOT a
+# prerequisite of `test:` above, so `make test` still runs on a machine without FFmpeg, while the
+# round-trip oracle - which needs the real encoder and the real decoder - runs under `test-aptx`.
+# a2dp_codec.c is linked for the shared matcher the vtable assigns to .matches (plan D-9c), and
+# aptx_rtp.c for aptx_config_select, which the adapter's select_config delegates to. No
+# $(FRAMEWORKS): like the others, this binary pulls in no Obj-C.
+$(BUILD)/test_aptx_encode: tests/test_aptx_encode.c $(APTX_CODEC) src/codec/aptx_rtp.c \
+		src/codec/a2dp_codec_aptx.h src/codec/aptx_rtp.h src/codec/aptx_scale.h \
+		src/codec/a2dp_codec.h src/codec/a2dp_codec.c src/bluetooth/avdtp.h | $(BUILD)
+	$(CC) $(CFLAGS) $(INCLUDES) $(FFMPEG_CFLAGS) tests/test_aptx_encode.c $(APTX_CODEC) \
+		src/codec/a2dp_codec.c src/codec/aptx_rtp.c -o $@ $(LDFLAGS) $(FFMPEG_LIBS)
+
 # Retry policy for the media-channel open (spec 008 REQ-2). Links avdtp.c for
 # avdtp_channel_open_retryable, the same function ClassicSession.m's open loop calls.
 # No $(FRAMEWORKS): the binary pulls in no Obj-C, same as the other test binaries.
@@ -187,6 +228,36 @@ test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden $(BUILD)/test_codec_vtable 
 	./$(BUILD)/test_codec_aptx
 	./$(BUILD)/test_aptx_scale
 	./$(BUILD)/test_channel_retry
+
+# The FFmpeg-bound aptX suite: the encoder adapter and the round-trip oracle (spec 003 REQ-1,
+# REQ-2, REQ-7). Opt-in on purpose - `test:` above never reaches libavcodec (plan D-C').
+#
+# The missing-FFmpeg guard lives HERE, in the recipe, and it FAILS instead of skipping. Both halves
+# are deliberate. A $(error ...) at file scope would take `make` and `make test` down with it for
+# everyone without Homebrew; and a recipe that printed "skipped" and exited 0 would turn an absent
+# dependency into a green harness, which Art. VI forbids (a test suite that silently skips is worse
+# than one that breaks). Message text is fixed so CI greps for it.
+test-aptx:
+	@if [ "$(HAVE_FFMPEG)" != "1" ]; then \
+		echo 'FAIL: libavcodec not found — install ffmpeg (pkg-config libavcodec)'; \
+		exit 1; \
+	fi
+	@$(MAKE) --no-print-directory $(BUILD)/test_aptx_encode
+	@./$(BUILD)/test_aptx_encode
+
+# Same suite under ASan/UBSan. Worth having precisely because encode() writes into a caller buffer
+# and into buffers of its own sized in create(): the store past APTX_ENC_MAX_PACKET, the planar
+# halves and the payload window are exactly what these sanitizers watch, and a "no allocation in
+# encode()" claim is only as good as the run that would notice one.
+test-aptx-asan:
+	@if [ "$(HAVE_FFMPEG)" != "1" ]; then \
+		echo 'FAIL: libavcodec not found — install ffmpeg (pkg-config libavcodec)'; \
+		exit 1; \
+	fi
+	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
+		$(FFMPEG_CFLAGS) tests/test_aptx_encode.c $(APTX_CODEC) src/codec/a2dp_codec.c \
+		src/codec/aptx_rtp.c -o $(BUILD)/test_aptx_encode_asan $(FFMPEG_LIBS)
+	./$(BUILD)/test_aptx_encode_asan
 
 # All six tests under ASan/UBSan. The golden variant matters because its localCapabilities
 # builder writes built[14] via 14 unchecked built[n++] stores (no capacity guard), and
@@ -243,7 +314,7 @@ install:
 clean:
 	rm -rf build
 
-.PHONY: all tools test test-asan install clean
+.PHONY: all tools test test-aptx test-aptx-asan test-asan install clean
 
 # Spec 009 T0 (gate F0): HCI reachability spike. Deliberately NOT part of `all` or `test:` —
 # it is a diagnostic, not product code, and it only enumerates/opens IOKit services.
