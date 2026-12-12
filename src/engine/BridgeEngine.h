@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// BridgeEngine: system audio -> LDAC -> headphones, start to finish.
+// BridgeEngine: system audio -> a codec chosen by the caller -> headphones, start to finish.
 
 #import <Foundation/Foundation.h>
+
+// The codec contract. The engine is codec-agnostic (spec 010 REQ-2): it carries a vtable pointer
+// and reads geometry from it once at start, never inside the pacing loop.
+#import "a2dp_codec.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -19,6 +23,16 @@ typedef NS_ENUM(NSInteger, BridgeState) {
 @property(nonatomic, copy, nullable) void (^onStateChange)(BridgeState state, NSString *message);
 @property(atomic, readonly) BridgeState state;
 
+// Streams through the codec `codec` describes (spec 010 REQ-2/REQ-4). quality is that codec's own
+// opaque knob (LDAC: 0 = HQ 990 kbps, 1 = SQ 660, 2 = MQ 330; aptX classic: fixed rate, ignored
+// by its adapter). sampleRate: 44100, 48000, 88200 or 96000 subject to what the codec and sink
+// support; the Mac's built-in output is switched to it while streaming and restored afterwards.
+// `codec` must outlive the session (a static vtable such as &a2dp_codec_ldac).
+- (void)startWithAddress:(NSString *)address codec:(const a2dp_codec_vtable *)codec
+                 quality:(int)quality sampleRate:(int)sampleRate;
+
+// Convenience wrapper: start with the LDAC adapter (&a2dp_codec_ldac). The public API the fork
+// shipped before the codec vtable existed, kept working unchanged as the default codec.
 // quality: 0 = HQ (990 kbps), 1 = SQ (660), 2 = MQ (330).
 // sampleRate: 44100, 48000, 88200 or 96000. The Mac's built-in output is switched
 // to this rate while streaming (capture is clocked by it) and restored afterwards.

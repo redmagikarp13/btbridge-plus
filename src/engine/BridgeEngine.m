@@ -17,7 +17,7 @@
 #import "AudioDevices.h"
 #import "ClassicSession.h"
 #import "SystemAudioTap.h"
-#include "ldac_rtp.h"
+#include "engine_pacing.h" // codec-agnostic inter-write spacing (spec 010 REQ-3 / plan D-D)
 #include "pcm_ring.h"
 
 static NSString *const kQualityNames[] = {@"HQ 990 kbps", @"SQ 660 kbps", @"MQ 330 kbps"};
@@ -33,7 +33,7 @@ static const double kJitterSeconds = 0.030;
 // If sending stalls for longer than this, resume from "now" instead of bursting.
 static const double kMaxCatchUpSeconds = 0.050;
 // Peak TPDF dither amplitude (~-90.5 dBFS peak, ~-98 dBFS RMS) injected only on
-// digital silence so sinks do not stall on hundreds of byte-identical zero LDAC frames.
+// digital silence so sinks do not stall on hundreds of byte-identical zero frames (any codec).
 static const float kSilenceDitherAmplitude = 3.0e-5f;
 
 static void applySilenceKeepaliveDither(float *pcm, int sampleCount, uint32_t *rngState) {
@@ -82,7 +82,16 @@ static BOOL isBluetoothAddress(NSString *address) {
     A2DPLink *_link;
     SystemAudioTap *_muteTap; // silences the speakers while the headphones change hands
     SystemAudioTap *_tap;     // the capture tap, created once the speakers are the output
-    ldac_rtp *_encoder;
+    // Codec-agnostic engine (spec 010 REQ-2). _codec is the caller's static vtable; the geometry
+    // it describes is read once at start into _framesPerCall/_maxPacket and cached, and the
+    // buffers are allocated from those numbers so the pacing loop reads no vtable field and
+    // allocates nothing.
+    const a2dp_codec_vtable *_codec;
+    a2dp_codec *_encoder;
+    int _framesPerCall; // PCM samples per channel one encode() call consumes (LDAC: 128)
+    int _maxPacket;     // bytes encode() can produce; sizes _pkt
+    float *_pcm;        // 2 * _framesPerCall interleaved stereo floats, allocated at start
+    uint8_t *_pkt;      // _maxPacket bytes, allocated at start
     pcm_ring _ring;
     pthread_t _encoderThread;
     BOOL _encoderRunning;
@@ -129,7 +138,18 @@ static BOOL isBluetoothAddress(NSString *address) {
 
 #pragma mark - Start
 
+// Default-codec convenience wrapper: LDAC, the codec this fork shipped with. Delegates to the
+// codec-aware entry with the LDAC adapter, so the pre-vtable public API keeps working (REQ-2).
 - (void)startWithAddress:(NSString *)address quality:(int)quality sampleRate:(int)sampleRate {
+    [self startWithAddress:address codec:&a2dp_codec_ldac quality:quality sampleRate:sampleRate];
+}
+
+- (void)startWithAddress:(NSString *)address codec:(const a2dp_codec_vtable *)codec
+                 quality:(int)quality sampleRate:(int)sampleRate {
+    if (!codec) {
+        NSLog(@"btbridge: start ignored, no codec vtable given");
+        return;
+    }
     dispatch_async(_work, ^{
         if (self.state != BridgeStateIdle) {
             NSLog(@"btbridge: start ignored, engine is busy (state %ld)", (long)self.state);
@@ -139,6 +159,7 @@ static BOOL isBluetoothAddress(NSString *address) {
             [self report:BridgeStateIdle message:[NSString stringWithFormat:@"Failed: \"%@\" isn't a Bluetooth address", address]];
             return;
         }
+        self->_codec = codec;
         self->_quality = quality < 0 || quality > 2 ? 0 : quality;
         self->_rate = sampleRate;
         [self report:BridgeStateConnecting message:@"Connecting…"];
@@ -150,18 +171,38 @@ static BOOL isBluetoothAddress(NSString *address) {
             return;
         }
         [self report:BridgeStateStreaming
-             message:[NSString stringWithFormat:@"Streaming LDAC %.1f kHz · %@", self->_rate / 1000.0,
-                                                kQualityNames[self->_quality]]];
+             message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · %@", codec->name,
+                                                self->_rate / 1000.0, kQualityNames[self->_quality]]];
     });
 }
 
 - (BOOL)bringUp:(NSString *)address error:(NSError **)error {
+    // Geometry is a property of the codec, not of the engine (spec 010 REQ-2). Read it once here
+    // and validate it before allocating anything: a2dp_codec.h says every geometry field is
+    // strictly positive, and a zero would size a zero-length buffer or an unwrappable pacing
+    // period. Validating first (002 D-10) means a malformed vtable can never reach a malloc/VLA.
+    _framesPerCall = _codec->frames_per_call;
+    _maxPacket = _codec->max_packet;
+    if (_framesPerCall <= 0 || _maxPacket <= 0) {
+        if (error) *error = engineError(@"the %s codec reported a bad buffer geometry (%d frames per call, %d bytes per packet)",
+                                        _codec->name, _framesPerCall, _maxPacket);
+        return NO;
+    }
+    // Allocate the pacing buffers once for the whole session: the encode loop must not malloc
+    // (Art. VI clause 3), and _pcm holds 2 * _framesPerCall interleaved stereo floats.
+    _pcm = (float *)calloc(2 * (size_t)_framesPerCall, sizeof(float));
+    _pkt = (uint8_t *)malloc((size_t)_maxPacket);
+    if (!_pcm || !_pkt) {
+        if (error) *error = engineError(@"out of memory for the %s audio buffers", _codec->name);
+        return NO; // whichever allocation succeeded is freed by the caller's tearDown
+    }
+
     // Mute first: once the headphones lose A2DP, macOS falls back to the speakers.
     _muteTap = [[SystemAudioTap alloc] initWithError:error];
     if (!_muteTap) return NO;
 
-    // Capture is clocked by the built-in output (see below), so run it at the rate
-    // LDAC will use; LDAC can then be negotiated the moment the headphones are ours.
+    // Capture is clocked by the built-in output (see below), so run it at the rate the codec
+    // will use; the codec can then be negotiated the moment the headphones are ours.
     AudioDeviceID builtIn = [AudioDevices builtInOutput];
     if (builtIn == kAudioObjectUnknown) {
         if (error) *error = engineError(@"this Mac has no built-in audio output to clock the capture from");
@@ -171,7 +212,7 @@ static BOOL isBluetoothAddress(NSString *address) {
     _address = address;
     _activity = [NSProcessInfo.processInfo
         beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
-                          reason:@"BTBridge LDAC audio streaming"];
+                          reason:[NSString stringWithFormat:@"BTBridge %s audio streaming", _codec->name]];
     [NSUserDefaults.standardUserDefaults setObject:@{@"address" : address, @"builtInRate" : @(_originalBuiltInRate)}
                                             forKey:kRecoveryKey];
     if ((_rate != 44100 && _rate != 48000 && _rate != 88200 && _rate != 96000) ||
@@ -206,10 +247,11 @@ static BOOL isBluetoothAddress(NSString *address) {
         };
 
         // Negotiate before anything else can stall: the headphones expect a prompt answer
-        // on a freshly opened signaling channel.
+        // on a freshly opened signaling channel. The link drives the whole handshake through the
+        // vtable (A2DPLink.m startWithCodec:atRate:error:), so the engine names no codec here.
         _link = [[A2DPLink alloc] initWithDevice:_device signaling:_signaling];
         NSError *linkErr = nil;
-        if ([_link startLDACAtRate:_rate error:&linkErr]) break;
+        if ([_link startWithCodec:_codec atRate:_rate error:&linkErr]) break;
 
         NSString *desc = linkErr.localizedDescription ?: @"";
         BOOL transient = [desc rangeOfString:@"result 454"].location != NSNotFound
@@ -225,9 +267,9 @@ static BOOL isBluetoothAddress(NSString *address) {
         _signaling = nil;
     }
     if (!_signaling) return NO;
-    _encoder = ldac_rtp_create(_rate, _quality, _link.mediaMTU);
+    _encoder = _codec->create(_rate, _quality, _link.mediaMTU);
     if (!_encoder) {
-        if (error) *error = engineError(@"the LDAC encoder couldn't be set up (%d Hz, MTU %u)", _rate, _link.mediaMTU);
+        if (error) *error = engineError(@"the %s encoder couldn't be set up (%d Hz, MTU %u)", _codec->name, _rate, _link.mediaMTU);
         return NO;
     }
 
@@ -356,15 +398,19 @@ static void *encoderMain(void *arg) {
 }
 
 // The encoder runs on its own real-time clock rather than on capture callbacks:
-//  - packets go out evenly (one every ~5 ms). The media channel is a byte stream that
-//    bluetoothd re-cuts into L2CAP packets as it reads, so two RTP packets written
-//    back to back can get merged and split at the MTU, corrupting both;
+//  - packets go out evenly (one every few ms). The media channel is a byte stream that
+//    bluetoothd re-cuts into L2CAP packets as it reads, so two packets written back to
+//    back can get merged and split at the MTU, corrupting both;
 //  - the tap only delivers audio while something is playing, and the headphones
 //    need a continuous stream, so gaps are filled with silence.
 // Captured audio is played kJitterSeconds behind capture to absorb callback jitter.
+// The loop is codec-agnostic (spec 010 REQ-2/REQ-3): the buffers and the catch-up window come
+// from the vtable geometry cached at start, no vtable field is read here, and the body does no
+// allocation, logging or locking (Art. VI clause 3).
 - (void)encodeLoop {
-    float pcm[LDAC_RTP_FRAMES * 2];
-    uint8_t pkt[LDAC_RTP_MAX_PACKET];
+    const int frames = _framesPerCall; // cached geometry, read once; not from the vtable
+    float *pcm = _pcm;                 // buffers allocated in -bringUp:error:, freed in teardown
+    uint8_t *pkt = _pkt;
     int fd = _link.mediaFd;
     if (fd < 0 || fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) < 0) {
         [self encoderFailed:@"the audio channel isn't usable"];
@@ -378,11 +424,12 @@ static void *encoderMain(void *arg) {
     uint64_t minNextWriteUs = 0;
     BOOL priming = YES; // waiting for the jitter buffer to fill before playing capture
     uint32_t ditherState = 0x9e3779b9u;
+    int callsSinceEmit = 0; // encode() calls since the last emitted packet; drives pacing (REQ-3)
 
     while (!atomic_load(&_stopEncoder) && !_link.interrupted) {
         uint64_t due = ticksToUs(mach_absolute_time() - start) * (uint64_t)_rate / 1000000;
-        if (due > consumed + maxBehind) consumed = due - LDAC_RTP_FRAMES; // stalled: don't burst to catch up
-        while (!atomic_load(&_stopEncoder) && consumed + LDAC_RTP_FRAMES <= due) {
+        if (due > consumed + maxBehind) consumed = due - frames; // stalled: don't burst to catch up
+        while (!atomic_load(&_stopEncoder) && consumed + frames <= due) {
             uint32_t queued = pcm_ring_available(&_ring);
             if (queued > maxQueued) {
                 pcm_ring_skip(&_ring, queued - jitter);
@@ -391,29 +438,30 @@ static void *encoderMain(void *arg) {
             }
             if (priming && queued >= jitter) priming = NO;
             float peak = 0;
-            if (!priming && pcm_ring_read(&_ring, pcm, LDAC_RTP_FRAMES)) {
-                for (int i = 0; i < LDAC_RTP_FRAMES * 2; i++) peak = fmaxf(peak, fabsf(pcm[i]));
+            if (!priming && pcm_ring_read(&_ring, pcm, frames)) {
+                for (int i = 0; i < frames * 2; i++) peak = fmaxf(peak, fabsf(pcm[i]));
                 uint32_t bits;
                 memcpy(&bits, &peak, sizeof bits);
                 uint32_t old = atomic_load(&_peakBits);
                 while (bits > old && !atomic_compare_exchange_weak(&_peakBits, &old, bits)) {
                 }
             } else {
-                memset(pcm, 0, sizeof pcm);
+                memset(pcm, 0, sizeof(float) * 2 * (size_t)frames);
                 if (!priming) {
                     priming = YES;
                     atomic_fetch_add(&_underruns, 1);
                 }
             }
-            if (peak < 1e-6f) applySilenceKeepaliveDither(pcm, LDAC_RTP_FRAMES * 2, &ditherState);
-            consumed += LDAC_RTP_FRAMES;
+            if (peak < 1e-6f) applySilenceKeepaliveDither(pcm, frames * 2, &ditherState);
+            consumed += frames;
 
-            int n = ldac_rtp_encode(_encoder, pcm, pkt);
+            callsSinceEmit++;
+            int n = _codec->encode(_encoder, pcm, pkt, _maxPacket);
             if (n < 0) {
-                [self encoderFailed:@"LDAC encoder error"];
+                [self encoderFailed:[NSString stringWithFormat:@"%s encoder error", _codec->name]];
                 return;
             }
-            if (n == 0) continue;
+            if (n == 0) continue; // still buffering; callsSinceEmit keeps accumulating
             // Enforce minimum inter-write spacing even during catch-up so back-to-back writes never
             // coalesce in bluetoothd's SOCK_STREAM buffer (measured: coalesced SDUs silence the sink).
             uint64_t nowUs = ticksToUs(mach_absolute_time() - start);
@@ -426,10 +474,13 @@ static void *encoderMain(void *arg) {
                 [self encoderFailed:@"headphones stopped accepting audio"];
                 return;
             }
-            int nf = n > 12 ? (pkt[12] & 0x0f) : 1;
-            if (nf < 1) nf = 1;
-            int frameSamples = _rate > 48000 ? LDAC_RTP_FRAMES * 2 : LDAC_RTP_FRAMES;
-            uint64_t pktUs = (uint64_t)(0.85 * ((double)nf * frameSamples / _rate) * 1000000.0);
+            // Pacing by geometry, not by sniffing the payload (spec 010 REQ-3 / plan D-D): the
+            // emitted packet represents callsSinceEmit * frames samples, so the minimum inter-write
+            // spacing comes from the counter, never from a codec byte. Equivalent to the old
+            // nf * frameSamples for LDAC (proved in tests/test_engine_pacing.c) and correct for
+            // aptX, where octet 12 would be compressed data.
+            uint64_t pktUs = engine_packet_us(callsSinceEmit, frames, _rate);
+            callsSinceEmit = 0;
             minNextWriteUs = ticksToUs(mach_absolute_time() - start) + pktUs;
             atomicMax(&_maxWriteUs, ticksToUs(mach_absolute_time() - t0));
             atomic_fetch_add(&_packets, 1);
@@ -488,8 +539,17 @@ static void *encoderMain(void *arg) {
     }
     [_link stop];
     _link = nil;
-    ldac_rtp_free(_encoder);
-    _encoder = NULL;
+    if (_codec) {
+        _codec->destroy(_encoder); // vtable teardown; destroy tolerates a NULL encoder
+        _encoder = NULL;
+    }
+    free(_pcm);
+    _pcm = NULL;
+    free(_pkt);
+    _pkt = NULL;
+    _framesPerCall = 0;
+    _maxPacket = 0;
+    _codec = NULL;
     if (_device) {
         _session.channelClosed = nil;
         _session.onInvalidated = nil;

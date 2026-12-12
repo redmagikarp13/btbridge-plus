@@ -250,6 +250,16 @@ $(BUILD)/test_aptx_encode: tests/test_aptx_encode.c $(APTX_CODEC) src/codec/aptx
 $(BUILD)/test_channel_retry: tests/test_channel_retry.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h | $(BUILD)
 	$(CC) $(CFLAGS) $(INCLUDES) tests/test_channel_retry.c src/bluetooth/avdtp.c -o $@ $(LDFLAGS)
 
+# Pacing equivalence of the codec-agnostic engine (spec 010 T1, REQ-3 / plan D-D). Pure arithmetic:
+# it compares the shared inline in src/engine/engine_pacing.h (the expression the encode loop runs)
+# against a transcription of the pkt[12]-sniff formula being deleted from BridgeEngine.m, plus the
+# aptX call-count cases. No .c is linked, no Obj-C, no libavcodec - same shape as test_aptx_scale -
+# so it belongs in `test:` and runs on a machine without FFmpeg. ldac_rtp.h is a prerequisite only
+# for LDAC_RTP_FRAMES (the LDAC frames_per_call), never for a call into the encoder.
+$(BUILD)/test_engine_pacing: tests/test_engine_pacing.c src/engine/engine_pacing.h \
+		src/codec/ldac_rtp.h | $(BUILD)
+	$(CC) $(CFLAGS) $(INCLUDES) tests/test_engine_pacing.c -o $@ $(LDFLAGS)
+
 # The string guard runs before any test binary and on purpose: a message reworded in A2DPLink.m
 # has to fail the target even when every C assertion still passes, because the golden's kErr*
 # literals are a transcription and cannot notice by themselves (REQ-7, added by T1's quality
@@ -265,6 +275,7 @@ $(BUILD)/test_channel_retry: tests/test_channel_retry.c src/bluetooth/avdtp.c sr
 # drift gate claims to protect. Measured on this machine: 0 warnings, CONFIG=release and debug.
 test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden $(BUILD)/test_codec_vtable $(BUILD)/test_codec_aptx \
 		$(BUILD)/test_avdtp_advertise $(BUILD)/test_aptx_scale $(BUILD)/test_channel_retry \
+		$(BUILD)/test_engine_pacing \
 		scripts/check-golden-strings.sh src/bluetooth/A2DPLink.m tests/test_codec_golden.c
 	$(CC) -fsyntax-only $(OBJCFLAGS) $(INCLUDES) src/bluetooth/A2DPLink.m
 	./scripts/check-golden-strings.sh
@@ -275,6 +286,7 @@ test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden $(BUILD)/test_codec_vtable 
 	./$(BUILD)/test_avdtp_advertise
 	./$(BUILD)/test_aptx_scale
 	./$(BUILD)/test_channel_retry
+	./$(BUILD)/test_engine_pacing
 
 # The FFmpeg-bound aptX suite: the encoder adapter and the round-trip oracle (spec 003 REQ-1,
 # REQ-2, REQ-7). Opt-in on purpose - `test:` above never reaches libavcodec (plan D-C').
@@ -333,7 +345,8 @@ test-asan: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h tests/
 		tests/test_codec_aptx.c src/codec/aptx_rtp.c src/codec/aptx_rtp.h \
 		tests/test_avdtp_advertise.c \
 		tests/test_aptx_scale.c src/codec/aptx_scale.h \
-		tests/test_channel_retry.c $(LDAC_LIB) | $(BUILD)
+		tests/test_channel_retry.c src/engine/engine_pacing.h \
+		tests/test_engine_pacing.c $(LDAC_LIB) | $(BUILD)
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
 		tests/test_avdtp.c src/bluetooth/avdtp.c -o $(BUILD)/test_avdtp_asan
 	./$(BUILD)/test_avdtp_asan
@@ -380,6 +393,12 @@ test-asan: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h tests/
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
 		tests/test_channel_retry.c src/bluetooth/avdtp.c -o $(BUILD)/test_channel_retry_asan
 	./$(BUILD)/test_channel_retry_asan
+	# The pacing equivalence is integer/double arithmetic on stack values, but it runs under the
+	# same sanitizers so every test binary in `test:` has an ASan/UBSan counterpart (and UBSan is
+	# what would trap a float-to-uint64 overflow if a geometry field ever reached it).
+	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
+		tests/test_engine_pacing.c -o $(BUILD)/test_engine_pacing_asan
+	./$(BUILD)/test_engine_pacing_asan
 
 install:
 	$(MAKE) CONFIG=release
