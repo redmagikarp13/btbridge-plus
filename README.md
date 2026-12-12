@@ -85,6 +85,13 @@ the builder's file paths. `make CONFIG=debug` builds an unoptimised build with a
 
 Other targets: `make tools`, `make test`, `make test-asan`, `make clean`.
 
+Optional aptX flavor: `make aptx-app` builds a separate `build/release/BTBridge-aptx.app`
+("BTBridge (aptX)") that links the aptX (classic) encoder against FFmpeg's libavcodec, found via
+`pkg-config` (`brew install pkg-config ffmpeg`). The default `make` needs only the Xcode Command
+Line Tools and never links libavcodec; `make install` still installs only the default build, and
+the aptX flavor needs that Homebrew FFmpeg present at runtime, so it is for building locally,
+not for distributing.
+
 ## Use
 
 1. Open BTBridge. A headphones icon appears in the menu bar. On first launch, allow

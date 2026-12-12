@@ -5,7 +5,8 @@
 #   make CONFIG=debug   build build/debug/BTBridge.app (-O0, debug info, dSYM)
 #   make tools          build the developer tools (caps, tone, reconnect)
 #   make test           run the unit tests (test-asan: with sanitizers)
-#   make test-aptx      run the aptX encoder adapter suite; the only target that needs libavcodec
+#   make test-aptx      run the aptX encoder adapter suite; needs libavcodec, like aptx-app
+#   make aptx-app       build build/release/BTBridge-aptx.app, the opt-in aptX flavor (needs libavcodec too)
 #   make install        copy the release app to /Applications
 #   make TEST_HOOKS=1   compile in the --autostart/--duration/--stats test hooks
 
@@ -151,6 +152,52 @@ $(APP): $(APP_SRCS) app/Info.plist $(BLUETOOTH) $(AUDIO) $(CODEC) $(ENGINE) $(HE
 		$(APP_SRCS) $(BLUETOOTH) $(AUDIO) $(CODEC) $(ENGINE) $(LDAC_LIB) \
 		-o $@/Contents/MacOS/BTBridge $(LDFLAGS) $(APP_FRAMEWORKS)
 	if [ -d $@/Contents/MacOS/BTBridge.dSYM ]; then mv $@/Contents/MacOS/BTBridge.dSYM $(BUILD)/; fi
+	$(STRIP) $@/Contents/MacOS/BTBridge
+	codesign --force --sign "$(SIGN_ID)" $@
+
+# Opt-in aptX app flavor (spec 010 plan D-A): a separate bundle, built only when the target is
+# named. Deliberately outside `all`, `test` and `install`: the product binary stays exactly what
+# $(APP) builds today, so the README's "Needs only the Xcode Command Line Tools" stays true and
+# `make install` never copies a build that requires the Homebrew dylibs at runtime. The recipe
+# mirrors $(APP) - same sources plus $(APTX_CODEC) and src/codec/aptx_rtp.c, same frameworks,
+# strip, codesign, rm -rf of bundle and dSYM - and links FFmpeg dynamically through pkg-config
+# (no -force_load, no static libs, no vendored dylib). The HAVE_FFMPEG guard lives in the recipe
+# and fails, exactly like test-aptx: a $(error) at file scope would take plain `make` down for
+# everyone without FFmpeg, and the guard runs before rm -rf/mkdir so a refusal leaves no
+# half-built bundle behind. Message text is fixed so CI greps for it.
+#
+# Bundle identity (spec 010 T2 decision, recorded here because it is deliberate): the flavor
+# keeps CFBundleIdentifier local.btbridge - it is by design the same product with a menu-picked
+# codec (that selector is spec 010 REQ-4, a later task), and the shared identifier also keeps
+# the System Audio Recording permission for both bundles instead of asking twice. What must
+# differ is the visible name, so the two artifacts can never be confused: the .app directory is
+# BTBridge-aptx.app and CFBundleName/CFBundleDisplayName become "BTBridge (aptX)" (plutil edits
+# the copied plist in place). Two
+# bundles with one identifier coexist fine on disk and in LaunchServices, which keys live
+# instances by path; `make install` copies only $(APP), so the installed app is never the
+# flavor. The T4 geometry knobs (APTX_RTP_HEADER_BYTES and the build stamp) thread in here
+# when they land; until then only the existing conditional APTX_N_FLAG is passed, matching
+# the test_aptx_encode recipe rather than the unconditional tone form (spec 003 BG-3).
+APTX_APP = $(BUILD)/BTBridge-aptx.app
+
+aptx-app: $(APTX_APP)
+
+$(APTX_APP): $(APP_SRCS) app/Info.plist $(BLUETOOTH) $(AUDIO) $(CODEC) $(ENGINE) $(HEADERS) \
+		$(LDAC_LIB) $(APTX_CODEC) src/codec/aptx_rtp.c | $(BUILD)
+	@if [ "$(HAVE_FFMPEG)" != "1" ]; then \
+		echo 'FAIL: libavcodec not found — install ffmpeg (pkg-config libavcodec)'; \
+		exit 1; \
+	fi
+	rm -rf $@ $(BUILD)/BTBridge-aptx.dSYM
+	mkdir -p $@/Contents/MacOS
+	cp app/Info.plist $@/Contents/Info.plist
+	plutil -replace CFBundleName -string 'BTBridge (aptX)' $@/Contents/Info.plist
+	plutil -replace CFBundleDisplayName -string 'BTBridge (aptX)' $@/Contents/Info.plist
+	$(CC) $(OBJCFLAGS) $(INCLUDES) $(FFMPEG_CFLAGS) $(APTX_N_FLAG) -DBTBRIDGE_HAVE_APTX=1 \
+		-Iapp -DBTBRIDGE_TEST_HOOKS=$(TEST_HOOKS) \
+		$(APP_SRCS) $(BLUETOOTH) $(AUDIO) $(CODEC) $(APTX_CODEC) src/codec/aptx_rtp.c $(ENGINE) $(LDAC_LIB) \
+		-o $@/Contents/MacOS/BTBridge $(LDFLAGS) $(APP_FRAMEWORKS) $(FFMPEG_LIBS)
+	if [ -d $@/Contents/MacOS/BTBridge.dSYM ]; then mv $@/Contents/MacOS/BTBridge.dSYM $(BUILD)/BTBridge-aptx.dSYM; fi
 	$(STRIP) $@/Contents/MacOS/BTBridge
 	codesign --force --sign "$(SIGN_ID)" $@
 
@@ -408,7 +455,7 @@ install:
 clean:
 	rm -rf build
 
-.PHONY: all tools test test-aptx test-aptx-asan test-asan install clean
+.PHONY: all tools test test-aptx test-aptx-asan test-asan aptx-app install clean
 
 # Spec 009 T0 (gate F0): HCI reachability spike. Deliberately NOT part of `all` or `test:` —
 # it is a diagnostic, not product code, and it only enumerates/opens IOKit services.
