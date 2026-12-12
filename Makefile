@@ -149,6 +149,14 @@ $(BUILD)/test_codec_aptx: tests/test_codec_aptx.c src/codec/aptx_rtp.c src/codec
 		src/codec/a2dp_codec.h src/bluetooth/avdtp.h | $(BUILD)
 	$(CC) $(CFLAGS) $(INCLUDES) tests/test_codec_aptx.c src/codec/aptx_rtp.c -o $@ $(LDFLAGS)
 
+# aptX float-to-s32 sample scale (spec 003 REQ-7, plan D-E). No .c is linked at all: f2s32 is
+# inline in src/codec/aptx_scale.h and the scale is a pure decision, and that header includes no
+# <libavcodec/*>, so this belongs in `test:` rather than in `test-aptx` (plan D-C'). aptx_rtp.h is
+# a prerequisite only for APTX_FRAME_SAMPLES, the width of one split; no Obj-C, so no $(FRAMEWORKS).
+$(BUILD)/test_aptx_scale: tests/test_aptx_scale.c src/codec/aptx_scale.h src/codec/aptx_rtp.h \
+		src/codec/a2dp_codec.h | $(BUILD)
+	$(CC) $(CFLAGS) $(INCLUDES) tests/test_aptx_scale.c -o $@ $(LDFLAGS)
+
 # Retry policy for the media-channel open (spec 008 REQ-2). Links avdtp.c for
 # avdtp_channel_open_retryable, the same function ClassicSession.m's open loop calls.
 # No $(FRAMEWORKS): the binary pulls in no Obj-C, same as the other test binaries.
@@ -169,7 +177,7 @@ $(BUILD)/test_channel_retry: tests/test_channel_retry.c src/bluetooth/avdtp.c sr
 # once the engine reads the vtable's fields, `test:` would still not have compiled the layer the
 # drift gate claims to protect. Measured on this machine: 0 warnings, CONFIG=release and debug.
 test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden $(BUILD)/test_codec_vtable $(BUILD)/test_codec_aptx \
-		$(BUILD)/test_channel_retry \
+		$(BUILD)/test_aptx_scale $(BUILD)/test_channel_retry \
 		scripts/check-golden-strings.sh src/bluetooth/A2DPLink.m tests/test_codec_golden.c
 	$(CC) -fsyntax-only $(OBJCFLAGS) $(INCLUDES) src/bluetooth/A2DPLink.m
 	./scripts/check-golden-strings.sh
@@ -177,15 +185,17 @@ test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden $(BUILD)/test_codec_vtable 
 	./$(BUILD)/test_codec_golden
 	./$(BUILD)/test_codec_vtable
 	./$(BUILD)/test_codec_aptx
+	./$(BUILD)/test_aptx_scale
 	./$(BUILD)/test_channel_retry
 
-# All five tests under ASan/UBSan. The golden variant matters because its localCapabilities
+# All six tests under ASan/UBSan. The golden variant matters because its localCapabilities
 # builder writes built[14] via 14 unchecked built[n++] stores (no capacity guard), and
 # ldac_rtp_create is called on paths that today return before its calloc.
 test-asan: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h tests/avdtp_fixtures.h \
 		tests/test_codec_golden.c src/codec/ldac_rtp.c src/codec/ldac_rtp.h $(LDAC_DIR)/inc/ldacBT.h \
 		tests/test_codec_vtable.c src/codec/a2dp_codec.h src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c \
 		tests/test_codec_aptx.c src/codec/aptx_rtp.c src/codec/aptx_rtp.h \
+		tests/test_aptx_scale.c src/codec/aptx_scale.h \
 		tests/test_channel_retry.c $(LDAC_LIB) | $(BUILD)
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
 		tests/test_avdtp.c src/bluetooth/avdtp.c -o $(BUILD)/test_avdtp_asan
@@ -213,6 +223,12 @@ test-asan: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h tests/
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
 		tests/test_codec_aptx.c src/codec/aptx_rtp.c -o $(BUILD)/test_codec_aptx_asan
 	./$(BUILD)/test_codec_aptx_asan
+	# The scale is inline arithmetic on a stack array, but the planar split in this test writes
+	# 2 * APTX_FRAME_SAMPLES words and UBSan is what turns a float-cast-overflow (a rounded value
+	# past the int32 domain) into a trap instead of a silent wrap. Still no libavcodec.
+	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
+		tests/test_aptx_scale.c -o $(BUILD)/test_aptx_scale_asan
+	./$(BUILD)/test_aptx_scale_asan
 	# The retry policy is a pure comparison, but it runs under the same sanitizers so
 	# every test binary in `test:` has an ASan/UBSan counterpart.
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
