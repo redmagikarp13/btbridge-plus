@@ -85,6 +85,10 @@ the builder's file paths. `make CONFIG=debug` builds an unoptimised build with a
 
 Other targets: `make tools`, `make test`, `make test-asan`, `make clean`.
 
+`make test` builds `BTBridge.app` and runs `scripts/check-app-links.sh` on it, so the claim below is
+a check and not a comment: the default binary must link neither `libavcodec` nor `libavutil`, and an
+aptX flavor bundle that exists in the same build directory must link both.
+
 Optional aptX flavor: `make aptx-app` builds a separate `build/release/BTBridge-aptx.app`
 ("BTBridge (aptX)") that links the aptX (classic) encoder against FFmpeg's libavcodec, found via
 `pkg-config` (`brew install pkg-config ffmpeg`). The default `make` needs only the Xcode Command

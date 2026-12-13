@@ -4,7 +4,7 @@
 #   make                build build/release/BTBridge.app (-O3, LTO, stripped)
 #   make CONFIG=debug   build build/debug/BTBridge.app (-O0, debug info, dSYM)
 #   make tools          build the developer tools (caps, tone, reconnect)
-#   make test           run the unit tests (test-asan: with sanitizers)
+#   make test           build the app, check what it links, run the unit tests (test-asan: with sanitizers)
 #   make test-aptx      run the aptX encoder adapter suite; needs libavcodec, like aptx-app
 #   make aptx-app       build build/release/BTBridge-aptx.app, the opt-in aptX flavor (needs libavcodec too)
 #   make install        copy the release app to /Applications
@@ -123,7 +123,9 @@ HAVE_FFMPEG   := $(if $(filter yes,$(FFMPEG_OK)),1,0)
 # -DBTBRIDGE_HAVE_APTX=1 plus the shared -DAPTX_FRAMES_PER_PACKET knob. Without it all three lists are
 # empty: the tone still builds LDAC-only, no aptX path is compiled in, and codec=aptx fails at runtime
 # naming pkg-config. The $(APP)/$(CODEC) recipe is untouched, so the product binary still links no
-# libavcodec (otool -L is the guard).
+# libavcodec - and since spec 010 T5 that is no longer a comment-only claim: `make test` runs
+# scripts/check-app-links.sh, which reads `otool -L` of the bundles built here and fails naming the
+# library (REQ-10).
 ifeq ($(HAVE_FFMPEG),1)
 TONE_APTX_SRCS  = $(APTX_CODEC) src/codec/aptx_rtp.c
 TONE_APTX_CFLAGS = $(FFMPEG_CFLAGS) -DBTBRIDGE_HAVE_APTX=1 -DAPTX_FRAMES_PER_PACKET=$(APTX_N) \
@@ -147,8 +149,13 @@ CODEC = src/codec/ldac_rtp.c src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c
 # The aptX classic encoder adapter. Its own variable, and deliberately NOT added to $(CODEC)
 # above: $(CODEC) feeds $(APP) and $(BUILD)/tone, so a single line there would make the product
 # binary require Homebrew (spec 003 plan D-C', ADR-0008 not yet in force). Only targets that link
-# $(FFMPEG_LIBS) may link $(APTX_CODEC), and $(APP) never does - `otool -L` on the app is the
-# guard for that. T6 is the task that wires the adapter into a tool, behind HAVE_FFMPEG.
+# $(FFMPEG_LIBS) may link $(APTX_CODEC), and $(APP) never does. That boundary used to be guarded by
+# nobody: "`otool -L` on the app is the guard" was prose, and no command ran otool (spec 010 E13).
+# scripts/check-app-links.sh is the guard now, run by `make test` against the bundle this command
+# built (REQ-10). Measured with the mutation this closes: relinking $(APP) with $(APTX_CODEC) in
+# $(CODEC) dies in the compiler on <libavcodec/avcodec.h>, and adding $(FFMPEG_LIBS) to the link
+# line alone dies in the script, naming libavcodec and libavutil. T6 is the task that wires the
+# adapter into a tool, behind HAVE_FFMPEG.
 APTX_CODEC = src/codec/a2dp_codec_aptx.c
 ENGINE = src/engine/BridgeEngine.m
 APP_SRCS = app/main.m app/AppDelegate.m
@@ -186,7 +193,10 @@ $(APP): $(APP_SRCS) app/Info.plist $(BLUETOOTH) $(AUDIO) $(CODEC) $(ENGINE) $(HE
 # Opt-in aptX app flavor (spec 010 plan D-A): a separate bundle, built only when the target is
 # named. Deliberately outside `all`, `test` and `install`: the product binary stays exactly what
 # $(APP) builds today, so the README's "Needs only the Xcode Command Line Tools" stays true and
-# `make install` never copies a build that requires the Homebrew dylibs at runtime. The recipe
+# `make install` never copies a build that requires the Homebrew dylibs at runtime. `test:` still
+# does not build it, but it does read it when it is there: scripts/check-app-links.sh requires both
+# libraries in this bundle and refuses the bundle outright on a tree where HAVE_FFMPEG is 0, so a
+# flavor left over from another build cannot be mistaken for this one (spec 010 REQ-10). The recipe
 # mirrors $(APP) - same sources plus $(APTX_CODEC) and src/codec/aptx_rtp.c, same frameworks,
 # strip, codesign, rm -rf of bundle and dSYM - and links FFmpeg dynamically through pkg-config
 # (no -force_load, no static libs, no vendored dylib). The HAVE_FFMPEG guard lives in the recipe
@@ -429,11 +439,54 @@ $(BUILD)/test_engine_pacing: tests/test_engine_pacing.c src/engine/engine_pacing
 # $(INCLUDES) the same search paths as the $(APP) rule) and emits nothing. T4 is the trap it closes:
 # once the engine reads the vtable's fields, `test:` would still not have compiled the layer the
 # drift gate claims to protect. Measured on this machine: 0 warnings, CONFIG=release and debug.
+#
+# Spec 010 T5 (REQ-10) closes the gap that comment announced, in three moves.
+#
+# One: the syntax-only pass takes the two files the drift gate's claims live behind -
+# src/engine/BridgeEngine.m, which since T1 reads the vtable's geometry fields, and
+# app/AppDelegate.m, which owns the codec menu and the `pkg-config` refusal text - with the flags
+# the $(APP) rule actually builds them with ($(OBJCFLAGS) plus -Iapp). Measured: 0 warnings,
+# release and debug, about 1.1 s for the pair.
+#
+# Two: a second, gated pass parses app/AppDelegate.m the way $(APTX_APP) compiles it, with
+# -DBTBRIDGE_HAVE_APTX=1, $(FFMPEG_CFLAGS) and the same conditional APTX_N_FLAG/APTX_H_FLAG the
+# flavor recipe passes. That branch is the only place in app/ that includes a2dp_codec_aptx.h and
+# therefore <libavcodec/*>, so without the flag it was the one layer of the flavor no gate ever
+# compiled. It stays behind ifeq(HAVE_FFMPEG,1) on purpose: `make test` must keep working on a
+# machine with no Homebrew (REQ-6 case 1), and on that machine the branch cannot be parsed at all.
+# Cost measured on this tree: 0.4 s. Because -fsyntax-only emits no artifact, no knob can be
+# satisfied by a cached binary here, so unlike the stamped aptX targets this pass needs no stamp.
+#
+# Three: `make test` now BUILDS the default app, as a prerequisite, and runs
+# scripts/check-app-links.sh first. That is a deliberate change in what `make test` costs, and the
+# reason is the finding this whole task answers: the guard that does not run protects nothing (E13),
+# and a link assertion about $(APP) has to read a binary the current command produced - which is
+# what a prerequisite guarantees and a timestamp cannot. The price, measured on this machine: the
+# app's own build is ~5.8 s from clean (`make -s`), so a cold `make -s test` runs 7-9 s; a warm one
+# is unchanged at ~2 s (three runs: 1.9, 2.5, 4.0 s, against 2.1 s before this change, and an
+# up-to-date $(APP) costs make nothing). The script's first assertion is what keeps the prerequisite
+# honest: with $(APP) removed from the list, a cold `make -s test` fails there with "run make first"
+# (measured) instead of grading a bundle that does not exist.
+#
+# The script's second argument is $(HAVE_FFMPEG), which decides how the flavor bundle is read: with
+# FFmpeg found, a bundle there must link both libraries; with it not found, a bundle there is a
+# leftover this command could not have built and the run FAILS - measured: `make PKG_CONFIG=false
+# -s test` on a tree holding BTBridge-aptx.app exits 1 naming it. That is the stale-artifact half of
+# REQ-10, chosen over a skip on purpose: REQ-6 case 1 starts from `make clean`, so the documented
+# no-FFmpeg path is unaffected, and the message names the remedy instead of hiding the bundle.
 test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden $(BUILD)/test_codec_vtable $(BUILD)/test_codec_aptx \
 		$(BUILD)/test_avdtp_advertise $(BUILD)/test_aptx_scale $(BUILD)/test_channel_retry \
 		$(BUILD)/test_engine_pacing \
-		scripts/check-golden-strings.sh src/bluetooth/A2DPLink.m tests/test_codec_golden.c
+		$(APP) \
+		scripts/check-golden-strings.sh scripts/check-app-links.sh \
+		src/bluetooth/A2DPLink.m src/engine/BridgeEngine.m app/AppDelegate.m tests/test_codec_golden.c
 	$(CC) -fsyntax-only $(OBJCFLAGS) $(INCLUDES) src/bluetooth/A2DPLink.m
+	$(CC) -fsyntax-only $(OBJCFLAGS) $(INCLUDES) -Iapp src/engine/BridgeEngine.m app/AppDelegate.m
+ifeq ($(HAVE_FFMPEG),1)
+	$(CC) -fsyntax-only $(OBJCFLAGS) $(INCLUDES) $(FFMPEG_CFLAGS) $(APTX_N_FLAG) $(APTX_H_FLAG) \
+		-DBTBRIDGE_HAVE_APTX=1 -Iapp app/AppDelegate.m
+endif
+	./scripts/check-app-links.sh "$(BUILD)" $(HAVE_FFMPEG)
 	./scripts/check-golden-strings.sh
 	./$(BUILD)/test_avdtp
 	./$(BUILD)/test_codec_golden
