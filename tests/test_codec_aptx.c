@@ -18,29 +18,49 @@
 //   aptx config: kExpectedAssertions 24 - check_constants 6, check_config_len 1, check_matrix 14,
 //                check_refusal_writes_nothing 1, check_reason_matches_verdict 1,
 //                check_mask_composition 1.
-//   aptx packet: kExpectedPacketAssertions 18 - check_packet_constants 4, check_packet_golden 13,
-//                check_packet_capacity 1 (spec 003 T4, REQ-3).
+//   aptx packet: kExpectedPacketAssertions 17 - check_packet_constants 5, check_packet_golden 11,
+//                check_packet_capacity 1 (spec 003 T4, REQ-3; re-derived by spec 010 T4 for the
+//                H = 0 default. Against the 18 the 12-octet build had: the three octet-level header
+//                checks (version, payload type, marker) are gone and one named negative assertion
+//                stands in their place, the four wire-field checks (sequence twice, timestamp twice)
+//                became checks of the packetiser's internal state, and check_packet_constants gained
+//                the payload-type constant, which no octet carries here but the knob build writes.
 // The two [meta] guards are not counted as assertions of their own; they only prove those 24 and
-// 18 ran. The two groups are counted separately on purpose: the exit status is the sum of both, so
+// 17 ran. The two groups are counted separately on purpose: the exit status is the sum of both, so
 // a mutation of the packetiser fails the run even while the config line still reads OK.
 //
 // What is NOT here: identity. Whether an endpoint is an aptX sink at all is the vtable's
 // .matches (a2dp_codec_match_ids), not select_config's business, and the LDAC adapter follows
 // the same split (src/codec/a2dp_codec_ldac.c:34-74 reads no vendor id either).
 //
-// Sources of the packet octets (rule 01; src/codec/aptx_rtp.c cites them the same way per field).
-// Every one of them is a public file, and the spec 003 T0 gate is what settled them:
+// Which build this suite belongs to, stated because the answer used to be the other one (spec 010
+// REQ-7): the default build, APTX_RTP_HEADER_BYTES = 0, the wire the ear approved (spec 003
+// E29/E32). It is NOT "the 12 build reports 9 of 18 failures at 0" any more - `make -s test` ends
+// with 0 failures here. Flip the knob with `make -s test APTX_H=12` and this suite fails on purpose,
+// on exactly the assertions that name the default - the H == 0 constant, APTX_RTP_MAX_PACKET == N *
+// 256, the two packet lengths, the two byte-for-byte goldens, "packet 2 is packet 1 octet for octet"
+// and the 0x80/0x60 negative (seven of the 17, measured): 12 is the negative control spec 003
+// measured, not a second approved path, and the binary prints the H and N it was compiled with
+// before any assertion so a stale artifact cannot hide behind either.
+//
+// Sources, with what each one decides in this build (rule 01; src/codec/aptx_rtp.c cites them the
+// same way per field). Every one of them is a public file, and the spec 003 T0 gate settled them:
 //   AOSP system/stack/a2dp/a2dp_vendor_aptx.cc:304-308 (Apache-2.0) - the codec-header hook of
-//   aptX classic is `// Nothing to do`, so there is no payload header: H = 0.
-//   AOSP system/bta/av/bta_av_aact.cc:2219 (Apache-2.0) - `uint8_t m_pt = 0x60;`, i.e. payload
-//   type 96, the same number this fork already sends for LDAC (src/codec/ldac_rtp.c:11).
-//   AOSP system/stack/a2dp/a2dp_vendor_aptx.cc:384 - useRtpHeaderMarkerBit() returns false, so the
-//   marker bit stays clean: octet 1 is 0x60, not 0xe0.
+//   aptX classic is `// Nothing to do`, so there is no payload header: APTX_PAYLOAD_HEADER_BYTES = 0,
+//   which is what the default packet is (header-less RTP plus that zero).
 //   IETF draft-ietf-payload-rtp-aptx-05 (written by APT Ltd, the holder of the codec) section 5.2 -
 //   coded samples "packed contiguously into payload octets", so the first payload octet is the first
-//   octet of the first frame; section 5.1 - PT is a dynamic payload type and the timestamp is per
-//   RFC 3550, the instant the first sample in the packet was taken; section 5.3 - a 4 ms default
-//   packetisation interval, which the FFmpeg frame granularity of 5.33 ms cannot express (plan D-B).
+//   octet of the first frame, and at H = 0 that is out[0].
+//   AOSP system/bta/av/bta_av_aact.cc:2219 (Apache-2.0) - `uint8_t m_pt = 0x60;`, i.e. payload type
+//   96, the number this fork already sends for LDAC (src/codec/ldac_rtp.c:11); and AOSP
+//   a2dp_vendor_aptx.cc:384 - useRtpHeaderMarkerBit() returns false, so the marker stays clean.
+//   Both decide octet 1 of the APTX_H=12 control packet only: in the default build no octet carries
+//   them, which is why they are pinned as constants here and not as wire bytes.
+//   IETF draft-ietf-payload-rtp-aptx-05 section 5.1 - PT is a dynamic payload type and the timestamp
+//   is per RFC 3550, the instant the first sample in the packet was taken; that is the unit of
+//   aptx_rtp_state::timestamp, which at H = 0 is stream bookkeeping that never reaches the air.
+//   Section 5.3 - a 4 ms default packetisation interval, which the FFmpeg frame granularity of
+//   5.33 ms cannot express (plan D-B).
 
 #include <stdio.h>
 #include <string.h>
@@ -52,8 +72,9 @@
 // the [meta] guard below is what proves this number, not this comment.
 #define kExpectedAssertions 24
 
-// ... and in the packet group (spec 003 T4). Same rule: pinned by its own [meta] guard.
-#define kExpectedPacketAssertions 18
+// ... and in the packet group (spec 003 T4, re-derived for H = 0 by spec 010 T4). Same rule: pinned
+// by its own [meta] guard.
+#define kExpectedPacketAssertions 17
 
 #define kSentinel 0xa5       // fills every output buffer before a call that may refuse
 #define kLenSentinel 0xa5a5u // fills *out_len before a call that may refuse
@@ -411,7 +432,8 @@ static void check_mask_composition(void) {
 }
 
 // ---------------------------------------------------------------------------
-// T4: the RTP packet (spec 003 REQ-3, plan D-B/D-I/D-J). Its own counters, its own printed line.
+// T4: the media packet (spec 003 REQ-3, plan D-B/D-I/D-J; re-derived for the H = 0 wire by spec
+// 010 T4). Its own counters, its own printed line.
 // ---------------------------------------------------------------------------
 
 static int pchecks;
@@ -437,9 +459,9 @@ static void expect_packet_bytes(const char *what, const uint8_t *got, const uint
     }
 }
 
-// One counted assertion over BOTH packets, on one masked octet. `mask` is what lets the payload
-// type (0x7f) and the marker bit (0x80) be pinned as the separate fields the spec names even though
-// they share octet 1.
+// One counted assertion over BOTH packets, on one masked octet. The mask is kept because the knob
+// build this suite no longer describes does pin two fields of one octet through it (payload type
+// 0x7f, marker 0x80); in the default build only the full-octet payload use below remains.
 static void expect_packet_octet(const char *what, const uint8_t *a, const uint8_t *b, size_t off, int mask,
                                 int want) {
     pchecks++;
@@ -450,26 +472,19 @@ static void expect_packet_octet(const char *what, const uint8_t *a, const uint8_
     }
 }
 
-// The two multi-byte RTP fields, read by hand here rather than through the packetiser. Big-endian
-// (network order), which is the RFC 3550 layout and also IETF draft-ietf-payload-rtp-aptx-05 5.2's
-// "network byte order" for the payload, so the direction is not this repo's invention.
-static long pkt_be16(const uint8_t *p, size_t off) { return (long)((p[off] << 8) | p[off + 1]); }
-static long pkt_be32(const uint8_t *p, size_t off) {
-    return (long)(((uint32_t)p[off] << 24) | ((uint32_t)p[off + 1] << 16) | ((uint32_t)p[off + 2] << 8) |
-                  (uint32_t)p[off + 3]);
-}
-
-// The golden pair's fixed seed. Neither number is round and neither half is zero, so a field written
-// little-endian, a field skipped or a counter that advances by the wrong amount shows up as a
-// mismatch instead of cancelling out. The state is handed to aptx_rtp_put() filled by the test, not
-// by aptx_rtp_seed(), because a random base would make the golden uncheckable.
+// The golden pair's fixed seed. Neither number is round and neither half is zero, so a counter that
+// advances by the wrong amount, skips a field or wraps at 8 bits shows up as a mismatch instead of
+// cancelling out. The state is handed to aptx_rtp_put() filled by the test, not by aptx_rtp_seed(),
+// because a random base would make the pin uncheckable. In this build the two numbers are stream
+// position only: no octet of the packet carries them (the byte-for-byte golden below is what proves
+// that), and they are asserted through the struct aptx_rtp_put() advances.
 #define kSeedSeq 0x1a2b
 #define kSeedTs 0x0f1e2d3cu
 
-// The timestamp of the second packet, spelled out per the build knob rather than computed by the
-// code under test: kSeedTs + N * 256 samples, i.e. 0x0f1e2d3c + 0x100 for N = 1 and + 0x300 for
-// N = 3. A knob value nobody has worked the arithmetic for is a build error here rather than a
-// golden that quietly agrees with the implementation.
+// The timestamp after one packet, spelled out per the build knob rather than computed by the code
+// under test: kSeedTs + N * 256 samples, i.e. 0x0f1e2d3c + 0x100 for N = 1 and + 0x300 for N = 3. A
+// knob value nobody has worked the arithmetic for is a build error here rather than a golden that
+// quietly agrees with the implementation.
 #if APTX_FRAMES_PER_PACKET == 1
 #define kGoldenTs2 0x0f1e2e3cu
 #elif APTX_FRAMES_PER_PACKET == 3
@@ -478,17 +493,14 @@ static long pkt_be32(const uint8_t *p, size_t off) {
 #error "APTX_FRAMES_PER_PACKET: spell kGoldenTs2 for this N (spec 003 T4 goldens N = 1 and N = 3)"
 #endif
 
-// Packet 1's twelve header octets, written out by hand from the sources at the top of this file:
-// 0x80 (V = 2, P = 0, X = 0, CC = 0), 0x60 (payload type 96 with the marker clean), 1a 2b (sequence,
-// big-endian), 0f 1e 2d 3c (timestamp, big-endian), then 00 00 00 01 for the SSRC - the same value
-// src/codec/ldac_rtp.c:88-89 leaves it. Packet 2 differs in the sequence (+1) and the timestamp
-// (+N*256) and in nothing else; that the SSRC and the version octet do not move is part of the pin.
-static const uint8_t kGoldenHdr1[APTX_RTP_HEADER_BYTES] = {0x80, 0x60, 0x1a, 0x2b, 0x0f, 0x1e,
-                                                           0x2d, 0x3c, 0x00, 0x00, 0x00, 0x01};
-static const uint8_t kGoldenHdr2[APTX_RTP_HEADER_BYTES] = {
-    0x80, 0x60, 0x1a, 0x2c,     (uint8_t)(kGoldenTs2 >> 24), (uint8_t)(kGoldenTs2 >> 16),
-    (uint8_t)(kGoldenTs2 >> 8), (uint8_t)kGoldenTs2,         0x00,
-    0x00, 0x00, 0x01};
+// No header octet golden exists in this file any more, and that is the point rather than an omission
+// (spec 010 REQ-7): APTX_RTP_HEADER_BYTES is 0, so `uint8_t kGoldenHdr[APTX_RTP_HEADER_BYTES]` would
+// be an array of no octets holding the twelve values the 12 build wrote. Measured on the pre-T4 tree
+// with -DAPTX_RTP_HEADER_BYTES=0, clang keeps the declaration alive with two
+// -Wexcess-initializers warnings and the suite then reports 9 of its 18 packet assertions as
+// failures, which is exactly the misleading state the re-derivation removes: the wire has no
+// 0x80, no 0x60, no sequence, no timestamp and no SSRC to spell, so the golden below is the frames
+// and the sentinel tail and nothing else.
 
 #define kPacketPayload (APTX_FRAMES_PER_PACKET * APTX_FRAME_BYTES)
 #define kPacketPad 8 // sentinel bytes past the packet: proves nothing is written beyond the length
@@ -507,23 +519,33 @@ static void fill_frames(void) {
 }
 
 static void check_packet_constants(void) {
-    // The 12 octets of RFC 3550 header. Deliberately its own constant, separate from the payload
-    // header below and removable on its own (plan D-I, the E9 annex): whether those 12 octets are
-    // actually on the air for aptX classic over this sink is still unknown, and only the T7 run
-    // settles it. Unit: bytes.
-    expect_packet("[P] APTX_RTP_HEADER_BYTES is the fixed RTP header", APTX_RTP_HEADER_BYTES, 12);
-    // No codec header between that RTP header and the frames. Unit: bytes.
+    // 1: the default build puts NO RTP header on the wire (spec 010 REQ-7, closing spec 003 BG-4).
+    // The approved path is the packet the ear accepted; the RFC 3550 fixed part survives only as the
+    // APTX_H=12 knob that reproduces the negative control spec 003 measured, and it is that knob's
+    // value this constant takes. Deliberately its own constant, separate from the payload header
+    // below and removable on its own (plan D-I, the E9 annex). Unit: bytes.
+    expect_packet("[P] APTX_RTP_HEADER_BYTES is 0 - no RTP header in the default build",
+                  APTX_RTP_HEADER_BYTES, 0);
+    // 2: no codec header before the frames either. Unit: bytes.
     // source: AOSP system/stack/a2dp/a2dp_vendor_aptx.cc:304-308 (the hook does nothing), and IETF
     // draft-ietf-payload-rtp-aptx-05 section 5.2 (samples packed contiguously).
     expect_packet("[P] APTX_PAYLOAD_HEADER_BYTES is zero - aptX classic has no payload header",
                   APTX_PAYLOAD_HEADER_BYTES, 0);
-    // The packet is header + payload header + N frames, and the arithmetic is stated against the
-    // literals 12 and 256 rather than against the other macros, so a change to either is reported.
-    expect_packet("[P] APTX_RTP_MAX_PACKET is 12 + N * 256", APTX_RTP_MAX_PACKET,
-                  12 + APTX_FRAMES_PER_PACKET * 256);
-    // One whole packet has to fit the media MTU (plan D-B), which is why the vtable's min_media_mtu
-    // and max_packet carry the same number. Unit: bytes.
+    // 3: with both at 0 the packet is the audio and nothing else. Stated against the literal 256
+    // rather than against the other macros, so a change to either is reported here. This is the
+    // number the vtable's max_packet carries and the number the media MTU has to hold. Unit: bytes.
+    expect_packet("[P] APTX_RTP_MAX_PACKET is N * 256 - 256 at N = 1, no header added",
+                  APTX_RTP_MAX_PACKET, APTX_FRAMES_PER_PACKET * 256);
+    // 4: one whole packet has to fit the media MTU (plan D-B), which is why the vtable's
+    // min_media_mtu and max_packet carry the same number. Unit: bytes.
     expect_packet("[P] APTX_RTP_MIN_MTU is one whole packet", APTX_RTP_MIN_MTU, APTX_RTP_MAX_PACKET);
+    // 5: the payload type is still defined, because the APTX_H=12 control writes it into octet 1 of
+    // its header (src/codec/aptx_rtp.c, under the #if). In this build no octet carries it, which is
+    // precisely why it is pinned as a constant here and no longer as a wire byte.
+    // source: AOSP system/bta/av/bta_av_aact.cc:2219 `uint8_t m_pt = 0x60;`, and IETF
+    // draft-ietf-payload-rtp-aptx-05 section 5.1 "PT - A dynamic payload type, MUST be used".
+    expect_packet("[P] APTX_RTP_PAYLOAD_TYPE stays 96 although no octet of this wire carries it",
+                  APTX_RTP_PAYLOAD_TYPE, 96);
 }
 
 static void check_packet_golden(void) {
@@ -534,63 +556,67 @@ static void check_packet_golden(void) {
     memset(p1, kSentinel, sizeof p1);
     memset(p2, kSentinel, sizeof p2);
 
-    // 5, 6: the first packet, length and every octet. The expected buffer is the golden header, the
-    // frames at APTX_RTP_HEADER_BYTES + APTX_PAYLOAD_HEADER_BYTES, and the untouched sentinel tail -
-    // so a packetiser that wrote past its own returned length fails here too.
+    // 6, 7: the first packet, length and every octet. The expected buffer is the frames at
+    // APTX_RTP_HEADER_BYTES + APTX_PAYLOAD_HEADER_BYTES - which is out[0] in this build - plus the
+    // untouched sentinel tail, so a packetiser that wrote a header, wrote past its returned length or
+    // took the frames from the wrong offset fails here. The length is pinned against the literal
+    // N * 256 rather than against APTX_RTP_MAX_PACKET so a build that grew the packet cannot agree
+    // with the golden by moving both sides together.
     int n1 = aptx_rtp_put(&st, g_frames, p1, sizeof p1);
-    expect_packet("[P] packet 1 length is 12 + N * 256", n1, APTX_RTP_MAX_PACKET);
+    const aptx_rtp_state after1 = st; // captured between the two puts: what 12 and 14 assert on
+    expect_packet("[P] packet 1 length is N * 256 - nothing is added in front of the audio", n1,
+                  APTX_FRAMES_PER_PACKET * 256);
     uint8_t want1[APTX_RTP_MAX_PACKET + kPacketPad];
     memset(want1, kSentinel, sizeof want1);
-    memcpy(want1, kGoldenHdr1, APTX_RTP_HEADER_BYTES);
     memcpy(want1 + APTX_RTP_HEADER_BYTES + APTX_PAYLOAD_HEADER_BYTES, g_frames, kPacketPayload);
-    expect_packet_bytes("[P] packet 1 byte for byte: RTP header, then the frames, nothing between", p1, want1,
+    expect_packet_bytes("[P] packet 1 byte for byte: the frames, no header octet before them, none after",
+                        p1, want1, sizeof p1);
+
+    // 8, 9: the second packet of the same stream, same frames, state carried in the seed struct. Its
+    // length again against the literal, and then the octet-for-octet comparison against packet 1:
+    // with no header the two packets are indistinguishable on the wire. That is the consequence of
+    // H = 0 a reader must not have to infer - there is no sequence number, no timestamp, no payload
+    // type and no marker in what the sink receives, and nothing (no SPF container, no marker, no
+    // payload counter) takes their place. The sink's own synchronisation is the E29/E32 question
+    // this build answers, not a defect of it.
+    int n2 = aptx_rtp_put(&st, g_frames, p2, sizeof p2);
+    expect_packet("[P] packet 2 length is N * 256 too", n2, APTX_FRAMES_PER_PACKET * 256);
+    expect_packet_bytes("[P] packet 2 is packet 1 octet for octet: no stream field reaches the wire", p2, p1,
                         sizeof p1);
 
-    // 7, 8: the second packet of the same stream, same frames, state carried in the seed struct.
-    int n2 = aptx_rtp_put(&st, g_frames, p2, sizeof p2);
-    expect_packet("[P] packet 2 length is 12 + N * 256", n2, APTX_RTP_MAX_PACKET);
-    uint8_t want2[APTX_RTP_MAX_PACKET + kPacketPad];
-    memset(want2, kSentinel, sizeof want2);
-    memcpy(want2, kGoldenHdr2, APTX_RTP_HEADER_BYTES);
-    memcpy(want2 + APTX_RTP_HEADER_BYTES + APTX_PAYLOAD_HEADER_BYTES, g_frames, kPacketPayload);
-    expect_packet_bytes("[P] packet 2 byte for byte: only the sequence and the timestamp moved", p2, want2,
-                        sizeof p2);
-
-    // 9, 10, 11: the fields the spec names, read out of the golden buffers instead of trusted from the
-    // length check above.
-    expect_packet_octet("[P] octet 0 is 0x80 in both packets (V = 2, no P, no X, CC = 0)", p1, p2, 0, 0xff,
-                        0x80);
-    // source: AOSP system/bta/av/bta_av_aact.cc:2219 `uint8_t m_pt = 0x60;`, and IETF
-    // draft-ietf-payload-rtp-aptx-05 section 5.1 "PT - A dynamic payload type, MUST be used".
-    expect_packet_octet("[P] the payload type is 96 in both packets", p1, p2, 1, 0x7f, 96);
-    // source: AOSP system/stack/a2dp/a2dp_vendor_aptx.cc:384, useRtpHeaderMarkerBit() is false.
-    expect_packet_octet("[P] the marker bit is clean in both packets", p1, p2, 1, 0x80, 0);
-
-    // 12, 13: the sequence number. Big-endian, seeded by the caller and advanced by one per PACKET
-    // (IETF draft-ietf-payload-rtp-aptx-05 section 5.1 per RFC 3550; the only counter an aptX packet
-    // has, since the payload carries none).
-    expect_packet("[P] packet 1 carries the seeded sequence number, big-endian", pkt_be16(p1, 2), kSeedSeq);
-    expect_packet("[P] packet 2's sequence number is contiguous (+1 per packet)",
-                  pkt_be16(p2, 2) - pkt_be16(p1, 2), 1);
-
-    // 14, 15: the timestamp, in samples since the first frame of the stream, advancing by the frames
-    // this packet carries. source: IETF draft-ietf-payload-rtp-aptx-05 section 5.1 ("the instant at
-    // which the first audio sample in the packet was sampled") and section 6.1 (clock = sampling rate).
-    expect_packet("[P] packet 1 carries the seeded timestamp, big-endian", pkt_be32(p1, 4), (long)kSeedTs);
-    expect_packet("[P] packet 2's timestamp advanced by N * 256 samples",
-                  pkt_be32(p2, 4) - pkt_be32(p1, 4), (long)APTX_FRAMES_PER_PACKET * APTX_FRAME_SAMPLES);
-
-    // 16: the first payload octet is the first octet of the first frame. This is the H = 0 pin: aptX
-    // classic has no frame-counting byte like LDAC's out[RTP_HEADER] (src/codec/ldac_rtp.c:90), and
-    // the octet at index 12 is audio, not bookkeeping. source: AOSP a2dp_vendor_aptx.cc:304-308.
+    // 10: the first payload octet is the first octet of the first frame. aptX classic has no
+    // frame-counting byte like LDAC's out[RTP_HEADER] (src/codec/ldac_rtp.c:90) and this build has no
+    // header in front of it, so the offset the constants declare is 0.
+    // source: AOSP a2dp_vendor_aptx.cc:304-308, IETF draft-ietf-payload-rtp-aptx-05 section 5.2.
     expect_packet_octet("[P] the payload starts at the first aptX frame - no header octet before it", p1, p2,
                         APTX_RTP_HEADER_BYTES + APTX_PAYLOAD_HEADER_BYTES, 0xff, g_frames[0]);
-    // 17: and the whole payload of the second packet is its input, verbatim, N frames long.
+
+    // 11: the named negative, because a reader who looks for 0x80 in the packet would otherwise think
+    // the framing is broken: the two octets the 12-octet build opened with are audio here. g_frames
+    // starts 0x4b, 0xce, so this is a real comparison and not the same check written twice.
+    expect_packet("[P] neither packet opens with the 0x80 0x60 pair the APTX_H=12 build writes",
+                  (p1[0] == 0x80 && p1[1] == 0x60) + (p2[0] == 0x80 && p2[1] == 0x60), 0);
+
+    // 12..15: the stream position, now an internal fact rather than a wire field.
+    // aptx_rtp_put() still advances seq by 1 per packet and timestamp by
+    // APTX_FRAMES_PER_PACKET * APTX_FRAME_SAMPLES per packet (the ldac_rtp.c:91-93 rule with LDAC's
+    // frame-count octet removed); nothing of it goes to the air, and the counters are what a future
+    // framing that needs them would start from.
+    expect_packet("[P] put #1 advanced the sequence counter by one (one per PACKET, the payload has none)",
+                  (long)after1.seq - (long)kSeedSeq, 1);
+    expect_packet("[P] put #2 advanced it by one more", (long)st.seq - (long)kSeedSeq, 2);
+    expect_packet("[P] put #1 left the timestamp at the spelled kGoldenTs2 for this N",
+                  (long)after1.timestamp, (long)kGoldenTs2);
+    expect_packet("[P] put #2 advanced the timestamp by N * APTX_FRAME_SAMPLES samples again",
+                  (long)st.timestamp - (long)after1.timestamp,
+                  (long)APTX_FRAMES_PER_PACKET * APTX_FRAME_SAMPLES);
+
+    // 16: and the whole payload of the second packet is its input, verbatim, N frames long.
     expect_packet_bytes("[P] packet 2's payload is the encoded frames verbatim",
                         p2 + APTX_RTP_HEADER_BYTES + APTX_PAYLOAD_HEADER_BYTES, g_frames, kPacketPayload);
 }
 
-// 18: a buffer one octet short refuses - returns -1, writes nothing, and leaves the stream state
+// 17: a buffer one octet short refuses - returns -1, writes nothing, and leaves the stream state
 // alone. Same policy as aptx_config_select() and as the adapter's capacity gate
 // (tests/test_aptx_encode.c assertion 8): a call the caller got wrong is an error, not a partial
 // packet on the wire.
@@ -615,6 +641,13 @@ static void check_packet_capacity(void) {
 }
 
 int main(void) {
+    // The geometry this binary was compiled with, printed before a single assertion (spec 010
+    // REQ-7, spec 003 BG-2): a command-line knob is not a prerequisite, so a warm tree can hand back
+    // a binary that predates the flag it is being run with. The line makes that visible instead of
+    // silent; the $(BUILD)/aptx-geo stamp in the Makefile is what forces the rebuild behind it.
+    printf("aptx build: H=%d N=%d max_packet=%d\n", (int)APTX_RTP_HEADER_BYTES,
+           (int)APTX_FRAMES_PER_PACKET, (int)APTX_RTP_MAX_PACKET);
+
     check_constants();
     check_config_len();
     check_matrix();

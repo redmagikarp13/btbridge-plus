@@ -84,7 +84,9 @@ bool aptx_config_select(const a2dp_codec_caps *caps, int sample_rate, uint8_t *o
 // same reason: sequence numbers and timestamps that begin at 0 make a restarted stream indistinguishable
 // from a continued one, and neither field needs to be predictable to be useful. RFC 3550 leaves the
 // initial value unspecified ("chosen at random"), which is the licence for this rather than any
-// measurement of ours.
+// measurement of ours. At the default APTX_RTP_HEADER_BYTES = 0 neither number is transmitted, so
+// this is a non-starting position kept for the packetiser's own counting and for the 12-octet control
+// build; the policy is deliberately identical in both builds rather than one rule per knob.
 void aptx_rtp_seed(aptx_rtp_state *st) {
     if (!st) return; // no state to seed, and this is not a call worth crashing a pacing loop for
     st->seq = (uint16_t)arc4random();
@@ -93,10 +95,10 @@ void aptx_rtp_seed(aptx_rtp_state *st) {
 
 // The RTP header octets, then the frames - and the header octets are gated on APTX_RTP_HEADER_BYTES
 // rather than written unconditionally, so the packet is exactly the shape that constant declares:
-// at the default 12 this is RFC 3550's fixed part followed by the frames at octet 12, and at 0 no
-// header octet is written at all and the frames start at out[0]. Without the gate a 0 build would
-// copy the payload to out[0] and then overwrite its first 12 octets with header bytes, i.e. destroy
-// audio while APTX_RTP_MAX_PACKET still claimed 256.
+// at the default 0 the frames start at out[0] and no header octet is written at all, and at the 12 of
+// the control build this is RFC 3550's fixed part followed by the frames at octet 12. Without the gate
+// a 0 build would copy the payload to out[0] and then overwrite its first 12 octets with header bytes,
+// i.e. destroy audio while APTX_RTP_MAX_PACKET still claimed 256.
 // The 12-octet layout is the one src/codec/ldac_rtp.c:80-93 already writes for LDAC, with LDAC's
 // frame-count octet at out[RTP_HEADER] (ldac_rtp.c:90) removed: aptX classic has no codec header and
 // no counter in the payload, so octet 12 onward is audio.
@@ -110,8 +112,9 @@ int aptx_rtp_put(aptx_rtp_state *st, const uint8_t *payload, uint8_t *out, size_
     const size_t payload_bytes = (size_t)APTX_FRAMES_PER_PACKET * APTX_FRAME_BYTES;
     // source: IETF draft-ietf-payload-rtp-aptx-05 section 5.2 - the coded samples go in contiguously.
     // The copy offset is the constant, not a literal, so the payload starts where APTX_RTP_MAX_PACKET
-    // says it does: at APTX_RTP_HEADER_BYTES + APTX_PAYLOAD_HEADER_BYTES = 12 with the default
-    // header, and at out[0] when that knob is 0. Either way this copy is the whole of the payload.
+    // says it does: at out[0] at the default APTX_RTP_HEADER_BYTES = 0, and at
+    // APTX_RTP_HEADER_BYTES + APTX_PAYLOAD_HEADER_BYTES = 12 in the control build. Either way this
+    // copy is the whole of the payload.
     memcpy(out + APTX_RTP_HEADER_BYTES + APTX_PAYLOAD_HEADER_BYTES, payload, payload_bytes);
 
 #if APTX_RTP_HEADER_BYTES > 0

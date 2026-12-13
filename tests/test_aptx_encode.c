@@ -13,11 +13,13 @@
 // and the group framing are all in the path - and decodes the result with FFmpeg's `aptx` decoder,
 // which is a second implementation of the same format written from the same public description.
 // Agreement between the two is strong evidence the bits are aptX classic bits at the right level.
-// The oracle decodes the RAW PAYLOAD only, taking the APTX_FRAME_BYTES bytes after the RTP header
-// out of each packet: aptX classic has no payload header (spec 003 T0 closed that, H = 0), so
-// there is nothing for the decoder to skip. That means the oracle says NOTHING about the RTP
+// The oracle decodes the RAW PAYLOAD only, taking the APTX_FRAME_BYTES bytes at
+// out + APTX_RTP_HEADER_BYTES out of each packet - which at the default H = 0 is out[0], the whole
+// packet: aptX classic has no payload header (spec 003 T0 closed that, H_payload = 0), so
+// there is nothing for the decoder to skip. That means the oracle says NOTHING about the wire
 // framing - the version octet, the payload type, the marker, the timestamp unit or the sequence
-// base. Those are pinned byte by byte in T4 (tests/test_codec_aptx.c), and a green run here must
+// base. Those are pinned in tests/test_codec_aptx.c, as constants and packetiser state rather than
+// as octets since spec 010 T4 made the header-less build the default, and a green run here must
 // not be read as covering them.
 //
 // Two measurements this file had to make before it could assert, both recorded here because they
@@ -257,6 +259,32 @@ static void measure(const float *ref, double *outL, double *outR, size_t n, int 
     *bestdc = worst_dc;
 }
 
+// The octets one packet must have, spelled as a NUMBER per supported geometry.
+// This literal replaces the parent's assertion (55e0b36, this file :311) `vt->max_packet ==
+// 12 + APTX_FRAME_BYTES`: a hardcoded 12 that equalled APTX_RTP_MAX_PACKET (src/codec/aptx_rtp.h:204)
+// only while H = 12 was the compiled default. This commit flips that default to H = 0 (max_packet 256),
+// so the old 12 no longer matched (268 != 256) and had to go. It is now a bare number per (H, N) pair
+// rather than a right-hand side rebuilt from the same macros aptx_rtp.h uses to compute
+// APTX_RTP_MAX_PACKET: re-derived from those macros the check would move in lockstep with production and
+// could never disagree with it, so a geometry drift would re-derive silently instead of failing here.
+// Measured counterexample against the real baseline: APTX_FRAMES_PER_PACKET = 3 makes production
+// max_packet 768, where the parent literal expected 268 - a geometry FAIL, exactly what a re-derived
+// form would hide. At this default such a build never reaches the assertion; N = 3 is refused three
+// times first, all measured here: the #error in the #if below, the resulting undeclared
+// kExpectedMaxPacket below, and the adapter's _Static_assert(N == 1) (src/codec/a2dp_codec_aptx.c:67).
+// The two numbers: 256 = 1 frame of APTX_FRAME_BYTES with no header (the default the ear approved,
+// spec 003 E29..E32 and spec 010 REQ-7), 268 = the same payload behind RFC 3550's 12-octet fixed part
+// (the negative control, aptx_rtp.h). Anything else is not a geometry this suite has a golden for -
+// the adapter refuses N != 1 by _Static_assert (src/codec/a2dp_codec_aptx.c:67), and aptx_rtp.h
+// refuses any H other than 0 or 12, so the #error below is a third net, not the only one.
+#if APTX_RTP_HEADER_BYTES == 0 && APTX_FRAMES_PER_PACKET == 1
+#define kExpectedMaxPacket 256
+#elif APTX_RTP_HEADER_BYTES == 12 && APTX_FRAMES_PER_PACKET == 1
+#define kExpectedMaxPacket 268
+#else
+#error "kExpectedMaxPacket: no golden for this (APTX_RTP_HEADER_BYTES, APTX_FRAMES_PER_PACKET) pair"
+#endif
+
 // ---------------------------------------------------------------------------
 // 1..3: identity and geometry, straight off the vtable.
 // ---------------------------------------------------------------------------
@@ -303,12 +331,17 @@ static void check_identity(void) {
                 vt->frames_per_call == APTX_FRAME_SAMPLES && vt->max_config_len == APTX_MAX_CONFIG_LEN &&
                     APTX_MAX_CONFIG_LEN == 1 && cfg_ok);
 
-    // One aptX frame per packet (plan D-B, N = 1 first), RTP header of 12 octets (RFC 3550; the
-    // E9-anexo caveat - whether those 12 bytes are on the air for aptX - is T4's question, not
-    // this one's), and no payload header (spec 003 T0 closed H = 0). min_media_mtu == max_packet
-    // because the packet has to fit whole (D-B).
-    expect_true("[E] geometry: max_packet == 12 + 256 and min_media_mtu == max_packet",
-                vt->max_packet == 12 + APTX_FRAME_BYTES && vt->min_media_mtu == vt->max_packet);
+    // One aptX frame per packet (plan D-B, N = 1; the adapter asserts it), no payload header (spec 003
+    // T0 closed H_payload = 0) and - since spec 010 T4 - no RTP header either in the default build, so
+    // the packet is 256 bytes of audio and nothing else. The expected number is the literal above,
+    // chosen by the (H, N) pair this binary was compiled at, so the same assertion stays green at the
+    // APTX_H=12 control (where the packet is 268) without being an arithmetic copy of the definition it
+    // checks (H is not the adapter's business; the octets are pinned in tests/test_codec_aptx.c).
+    // min_media_mtu == max_packet is the D-B invariant: the packet must fit whole.
+    expect_true("[E] geometry: max_packet == 256 at (H=0, N=1) / 268 at (H=12, N=1), a literal, and "
+                "min_media_mtu == max_packet",
+                vt->max_packet == kExpectedMaxPacket &&
+                    vt->min_media_mtu == vt->max_packet);
 }
 
 // ---------------------------------------------------------------------------
@@ -479,8 +512,10 @@ static void check_encode_loop(void) {
     }
 
     // groups - 1 priming calls, then one packet per call. Measured with groups = 4: 3 zeros and
-    // 197 packets of exactly 268 bytes, the last three groups of the run still held in the adapter
-    // when the loop ends (they are not lost, they are the tail destroy() discards).
+    // 197 packets of exactly APTX_RTP_MAX_PACKET bytes (256 at the default H = 0; the run that first
+    // measured this saw 268 because the header was the default then), the last three groups of the run
+    // still held in the adapter when the loop ends (they are not lost, they are the tail destroy()
+    // discards).
     checks++;
     if (!(zeros == groups - 1 && late_zero == 0 && packets == (long)(kCalls - (groups - 1)) &&
           errors == 0 && wrong_len == 0 && short_out == 0)) {
@@ -604,6 +639,12 @@ static void check_oracle(void) {
 }
 
 int main(void) {
+    // Which build this binary is, before any assertion (spec 010 REQ-7, closing spec 003 BG-2): both
+    // geometry knobs are compile-time, so a green line means nothing without the H and N it was
+    // produced with. The values come from the macros, not from the vtable, so a stale artifact cannot
+    // disagree with the header it was compiled against.
+    printf("aptx build: H=%d N=%d max_packet=%d\n", (int)APTX_RTP_HEADER_BYTES,
+           (int)APTX_FRAMES_PER_PACKET, (int)APTX_RTP_MAX_PACKET);
     build_signals();
     check_identity();
     check_matches();

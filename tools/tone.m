@@ -80,9 +80,10 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
     float pcm[2 * TONE_MAX_FRAMES];
     // Sized to hold the padding path, not just one codec's cap: BTBRIDGE_PAD_TO_MTU can pad an LDAC
     // packet up to the channel's outMTU (895 measured), which libldac's own 679-byte cap never reaches
-    // on its own, and the aptX classic packet is smaller still (268 at N=1, 780 at N=3 --
-    // src/codec/aptx_rtp.h:171-173). One fixed 1024-byte buffer serves both, and the codec's own
-    // max_packet is checked below so a future, wider codec fails loudly instead of overrunning.
+    // on its own, and the aptX classic packet is smaller still (APTX_RTP_MAX_PACKET: 256 at the
+    // default H = 0 and N = 1, 768 at N = 3 -- src/codec/aptx_rtp.h). One fixed 1024-byte buffer serves
+    // both, and the codec's own max_packet is checked below so a future, wider codec fails loudly
+    // instead of overrunning.
     uint8_t pkt[1024];
     if ((size_t)codec->max_packet > sizeof pkt) {
         fprintf(stderr, "FAIL: %s max_packet %d exceeds the tone's %zu-byte buffer\n",
@@ -129,9 +130,10 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
 
     // Does this codec report a per-packet frame count in the packet, or is the span a fixed constant?
     // LDAC writes one at pkt[12] (src/codec/ldac_rtp.c:90); aptX classic has no payload header and no
-    // count octet (src/codec/aptx_rtp.h:100-109), so its byte 12 is the first RTP octet -- reading it
-    // would make the pace depend on frame content, which is the E23 defect D-H exists to prevent. The
-    // flag only exists where the aptX adapter was compiled in; without FFmpeg the only codec is LDAC.
+    // count octet (the APTX_PAYLOAD_HEADER_BYTES block of src/codec/aptx_rtp.h), so octet 12 of an aptX
+    // packet is audio -- reading it would make the pace depend on frame content, which is the E23
+    // defect D-H exists to prevent. The flag only exists where the aptX adapter was compiled in;
+    // without FFmpeg the only codec is LDAC.
 #ifdef BTBRIDGE_HAVE_APTX
     int isAptx = (codec == &a2dp_codec_aptx);
 #endif
@@ -312,6 +314,12 @@ int main(int argc, const char *argv[]) {
         } else if (strcmp(codecName, "aptx") == 0) {
 #ifdef BTBRIDGE_HAVE_APTX
             codec = &a2dp_codec_aptx;
+            // Which build this binary is (spec 010 REQ-7, closing spec 003 BG-2): the packet geometry is
+            // a compile-time knob pair, so a run's log has to name the H and N it actually used. Printed
+            // before any Bluetooth side effect, and taken from the macros rather than the vtable so it
+            // reports the build even if the vtable were later changed to disagree.
+            printf("aptx build: H=%d N=%d max_packet=%d\n", (int)APTX_RTP_HEADER_BYTES,
+                   (int)APTX_FRAMES_PER_PACKET, (int)APTX_RTP_MAX_PACKET);
             // aptX classic has no quality knob: it is fixed-rate at 384 kbps (spec 003 E3).
             printf("aptX classic is CBR 384 kbps; the quality argument is ignored\n");
 #else

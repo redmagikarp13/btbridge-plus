@@ -14,8 +14,9 @@ CC = clang
 MIN_MACOS = 14.2
 CONFIG ?= release
 TEST_HOOKS ?= 0
-# aptX classic frames per packet (spec 003 plan D-B gate): 1 (268 B, 187.5 pkt/s) or 3 (780 B,
-# 62.5 pkt/s). Build-global for every FFmpeg-bound aptX target: the -DAPTX_FRAMES_PER_PACKET line
+# aptX classic frames per packet (spec 003 plan D-B gate): 1 (256 B, 187.5 pkt/s) or 3 (768 B,
+# 62.5 pkt/s) at the default RTP header of 0 octets; each of those grows by 12 with APTX_H=12.
+# Build-global for every FFmpeg-bound aptX target: the -DAPTX_FRAMES_PER_PACKET line
 # below goes to the tone and to both test-aptx recipes, each of which compiles the packetiser, the
 # adapter and the test in one command, so no target can test an N other than the one it was asked
 # for (spec 003 T6 quality review, R2: a knob the tests ignored made `make test-aptx APTX_N=3`
@@ -30,6 +31,32 @@ APTX_N ?= 1
 # (the default) this is empty, so the default compile lines stay byte-identical to the pre-knob ones
 # rather than carrying a -D that duplicates aptx_rtp.h's fallback define.
 APTX_N_FLAG = $(if $(filter 1,$(APTX_N)),,-DAPTX_FRAMES_PER_PACKET=$(APTX_N))
+
+# Octets of RTP header the packetiser puts in front of the frames (spec 010 REQ-7, plan D-E). The
+# default is 0, matching aptx_rtp.h: no header, no sequence number, no timestamp, no payload type and
+# no marker on the wire, which is the geometry the audible A/B of spec 003 E29..E32 approved. 12 is the
+# negative control that measurement was taken against and nothing else, so `make -s test APTX_H=12` is
+# RED BY DESIGN: it fails 7 of the packet suite's 17 assertions and the target exits non-zero. That is
+# the control working - a run that came back green at H=12 would mean the suite stopped naming the
+# default - so do not "repair" it; compare the count instead (spec 010 T4).
+# What stops a knob-built artifact from being read as the default is the stamp below plus the
+# `aptx build: H=.. N=.. max_packet=..` line that the three binaries running packetiser or encoder
+# assertions print before their first check: test_codec_aptx, test_aptx_encode and tone. The aptX flavor
+# bundle is the exception and is stamped indirectly (its own compile line carries the -D, and the stamp
+# removes it when H or N changes); it prints nothing, because T4 may not touch app/ - `git diff --stat
+# -- src/engine app` is empty for this commit (spec 003 BG-4 for the default itself, BG-3 for the
+# asymmetry of threading the flag only where the packetiser is compiled). Same conditional
+# form as APTX_N_FLAG and for the same reason: at the default this is empty, so the default compile
+# lines stay byte-identical, and the flag is passed to the aptX targets only - never to $(APP), which
+# compiles no aptX at all (REQ-9).
+APTX_H ?= 0
+APTX_H_FLAG = $(if $(filter 0,$(APTX_H)),,-DAPTX_RTP_HEADER_BYTES=$(APTX_H))
+
+# The geometry the artifacts in this tree were last BUILT at: the removal of what depends on it happens
+# at parse time (a $(shell), which -n does not suppress, so it is wrapped in the dry-run guard), and the
+# record itself is written by the recipes that produce the artifacts. The file is only ever an order-only
+# prerequisite, so its timestamp decides nothing. Both live down below, after APTX_APP, because they expand
+# paths while make reads the file.
 
 BUILD = build/$(CONFIG)
 APP = $(BUILD)/BTBridge.app
@@ -99,7 +126,8 @@ HAVE_FFMPEG   := $(if $(filter yes,$(FFMPEG_OK)),1,0)
 # libavcodec (otool -L is the guard).
 ifeq ($(HAVE_FFMPEG),1)
 TONE_APTX_SRCS  = $(APTX_CODEC) src/codec/aptx_rtp.c
-TONE_APTX_CFLAGS = $(FFMPEG_CFLAGS) -DBTBRIDGE_HAVE_APTX=1 -DAPTX_FRAMES_PER_PACKET=$(APTX_N)
+TONE_APTX_CFLAGS = $(FFMPEG_CFLAGS) -DBTBRIDGE_HAVE_APTX=1 -DAPTX_FRAMES_PER_PACKET=$(APTX_N) \
+                   $(APTX_H_FLAG)
 TONE_APTX_LIBS  = $(FFMPEG_LIBS)
 else
 TONE_APTX_SRCS   =
@@ -175,15 +203,91 @@ $(APP): $(APP_SRCS) app/Info.plist $(BLUETOOTH) $(AUDIO) $(CODEC) $(ENGINE) $(HE
 # the copied plist in place). Two
 # bundles with one identifier coexist fine on disk and in LaunchServices, which keys live
 # instances by path; `make install` copies only $(APP), so the installed app is never the
-# flavor. The T4 geometry knobs (APTX_RTP_HEADER_BYTES and the build stamp) thread in here
-# when they land; until then only the existing conditional APTX_N_FLAG is passed, matching
-# the test_aptx_encode recipe rather than the unconditional tone form (spec 003 BG-3).
+# flavor. Both geometry knobs thread in here, in the conditional APTX_N_FLAG / APTX_H_FLAG form
+# (spec 003 BG-3: never the unconditional tone form, and at the defaults both expand to nothing, so
+# the command this recipe runs is the one T2 left), and the bundle is one of the artifacts the stamp below
+# removes when H or N differ from what it was last built at - so an APTX_H=12 flavor can never be "already
+# built" in a tree that last saw H = 0.
 APTX_APP = $(BUILD)/BTBridge-aptx.app
+
+# --- the geometry stamp (spec 010 T4, closing spec 003 BG-2) -------------------
+# build/$(CONFIG)/aptx-geo records the H and N that the artifacts in this tree were LAST BUILT at, and
+# the shell below removes every artifact whose octets depend on them when the pair asked for differs
+# from the pair recorded. A command-line variable is no prerequisite, so without this `make test
+# APTX_H=12` after `make test` answers "up to date", runs the cached H = 0 binary and prints 17
+# assertions 0 failures for a knob it never compiled - measured by disabling the write, which is
+# precisely the false green the stamp exists to make impossible.
+#
+# The removal stays at PARSE time on purpose: as a file target the stamp has no normal prerequisites, so
+# once it exists make calls it up to date and skips the recipe forever. Invalidation is by REMOVAL and by
+# nothing else, because the file is an ORDER-ONLY prerequisite wherever it is named: it must exist, and
+# its timestamp decides nothing. Two measured reasons. As a normal prerequisite it is not even reliable -
+# two back-to-back make invocations land inside the same second (aptx-geo and test_codec_aptx both at
+# 1797120833), an equal timestamp does not rebuild, and the stale binary ran. And it would be wasteful the
+# other way: the write happens after the compile returns, so a build crossing a second boundary would
+# leave the stamp newer than the artifact it just made and cost one pointless rebuild on the next run.
+# Warm tree at an unchanged geometry prints no aptX compile at all (measured: `make -n tools test` right
+# after `make tools test`, three runs in a row).
+#
+# The WRITE moved to the end of the recipes that build the stamped artifacts (APTX_GEO_SET below), and
+# that split is the point. A stamp written at parse time announces a geometry the tree has not produced
+# yet: `make -s test APTX_H=13` reached the #error in aptx_rtp.h, compiled nothing, and left the file
+# reading H=13 for a build that never happened - measured on the previous revision of this block.
+# Written by the recipes, the stamp can only name a geometry that was actually compiled; a refused
+# knob leaves it at the last value that built, with that value's artifacts removed as well, so nothing
+# stale is left on disk either. APTX_GEO_SET rewrites only when the content differs, so the file stays a
+# statement about the tree rather than about the last time a recipe ran; the order-only link above is what
+# keeps that write from ever costing extra work.
+#
+# The removal is SKIPPED in a dry run, and it has to be asked for explicitly: $(shell) is not suppressed
+# by -n while recipes are, so `make -n aptx-app APTX_H=12` used to delete the bundle and the test
+# binaries while printing command lines only (measured). APTX_DRY recognises the three shapes the flag
+# takes in MAKEFLAGS on this machine's GNU make 3.81, all measured: a word of its own ("n", from -n or
+# --dry-run), glued into the short-option cluster make puts first ("sn" from -sn, "nB" from -Bn), and
+# dashed after a long option ("-n", "-sn" following --no-print-directory - which is how test-aptx calls
+# its own sub-make, so the case matters twice). Each exclusion in the two tests below is there because a
+# real invocation was measured firing it wrongly: --% for --no-print-directory and --jobserver-fds,
+# %=% for APTX_H=12 and for the first word of a multi-word override (SIGN_ID="BTBridge Local Signing"
+# splits into "SIGN_ID=BTBridge", "Local", "Signing"), $(MAKECMDGOALS) for goals named clean/install and
+# %/% for a path argument. The direction of the residue matters: reading a real build as a dry run
+# silently disables the invalidation, so every one of those was checked against `make sub`-shaped
+# inheritance, where the sub-make sees " --no-print-directory -s" and must NOT read as dry (verified).
+# A command-line override carrying a space is not a fourth hazard the word-splitting has to dodge: on
+# this machine's GNU make 3.81 the value lives in MAKEOVERRIDES, and the copy that reaches MAKEFLAGS
+# keeps the embedded space escaped so the whole thing stays one NAME=value word - `FOO="bar -nv"` thus
+# never surfaces `-nv` as a dashed word, and APTX_DRY stays empty under it while a real -n sets it to 1
+# (both measured here).
+#
+# The paths stay quoted because $(BUILD) could be empty if BUILD were ever redefined, and rm -rf '' is
+# harmless while rm -rf / is not; nothing here expands to the filesystem root today.
+APTX_GEO = $(BUILD)/aptx-geo
+APTX_GEO_WANTED = H=$(APTX_H) N=$(APTX_N)
+APTX_GEO_TARGETS = '$(BUILD)/tone' '$(BUILD)/test_codec_aptx' '$(BUILD)/test_codec_aptx_asan' \
+                   '$(BUILD)/test_aptx_encode' '$(BUILD)/test_aptx_encode_asan' '$(APTX_APP)'
+
+APTX_MF_FIRST := $(filter-out $(MAKECMDGOALS) --% %=%,$(firstword $(MAKEFLAGS)))
+APTX_MF_DASH := $(strip $(foreach w,$(MAKEFLAGS),$(if $(filter -%,$(w)),$(if $(findstring --,$(w)),,$(if $(findstring =,$(w)),,$(if $(findstring /,$(w)),,$(if $(findstring n,$(w)),1)))))))
+APTX_DRY := $(if $(filter n -n,$(MAKEFLAGS)),1,$(if $(APTX_MF_DASH),1,$(if $(APTX_MF_FIRST),$(if $(findstring n,$(APTX_MF_FIRST)),1))))
+
+$(if $(APTX_DRY),,$(shell if [ "$$(cat '$(APTX_GEO)' 2>/dev/null)" != '$(APTX_GEO_WANTED)' ]; then rm -rf $(APTX_GEO_TARGETS); fi))
+
+# The file needs a rule only so that it EXISTS as an order-only prerequisite on a tree that has never
+# recorded a build (a fresh clone, or a -n run that skipped the block above). The content is a deliberate
+# non-value: no geometry has been realized, and the file appearing must not claim one. An operator cats
+# this to see what the tree holds, so "unknown" is the honest answer before the first aptX artifact is
+# built.
+$(APTX_GEO): | $(BUILD)
+	@printf 'H=unknown N=unknown\n' > $@
+
+# The last line of every recipe that builds one of $(APTX_GEO_TARGETS). Placed right after the compile
+# and before any test run: the artifact exists once the compiler returns, and the packet suite is
+# expected to fail at H=12, so stamping after the run would lose the record for a build that happened.
+APTX_GEO_SET = @if [ "$$(cat '$(APTX_GEO)' 2>/dev/null)" != '$(APTX_GEO_WANTED)' ]; then printf 'H=%s N=%s\n' '$(APTX_H)' '$(APTX_N)' > '$(APTX_GEO)'; fi
 
 aptx-app: $(APTX_APP)
 
 $(APTX_APP): $(APP_SRCS) app/Info.plist $(BLUETOOTH) $(AUDIO) $(CODEC) $(ENGINE) $(HEADERS) \
-		$(LDAC_LIB) $(APTX_CODEC) src/codec/aptx_rtp.c | $(BUILD)
+		$(LDAC_LIB) $(APTX_CODEC) src/codec/aptx_rtp.c | $(BUILD) $(APTX_GEO)
 	@if [ "$(HAVE_FFMPEG)" != "1" ]; then \
 		echo 'FAIL: libavcodec not found — install ffmpeg (pkg-config libavcodec)'; \
 		exit 1; \
@@ -193,13 +297,14 @@ $(APTX_APP): $(APP_SRCS) app/Info.plist $(BLUETOOTH) $(AUDIO) $(CODEC) $(ENGINE)
 	cp app/Info.plist $@/Contents/Info.plist
 	plutil -replace CFBundleName -string 'BTBridge (aptX)' $@/Contents/Info.plist
 	plutil -replace CFBundleDisplayName -string 'BTBridge (aptX)' $@/Contents/Info.plist
-	$(CC) $(OBJCFLAGS) $(INCLUDES) $(FFMPEG_CFLAGS) $(APTX_N_FLAG) -DBTBRIDGE_HAVE_APTX=1 \
+	$(CC) $(OBJCFLAGS) $(INCLUDES) $(FFMPEG_CFLAGS) $(APTX_N_FLAG) $(APTX_H_FLAG) -DBTBRIDGE_HAVE_APTX=1 \
 		-Iapp -DBTBRIDGE_TEST_HOOKS=$(TEST_HOOKS) \
 		$(APP_SRCS) $(BLUETOOTH) $(AUDIO) $(CODEC) $(APTX_CODEC) src/codec/aptx_rtp.c $(ENGINE) $(LDAC_LIB) \
 		-o $@/Contents/MacOS/BTBridge $(LDFLAGS) $(APP_FRAMEWORKS) $(FFMPEG_LIBS)
 	if [ -d $@/Contents/MacOS/BTBridge.dSYM ]; then mv $@/Contents/MacOS/BTBridge.dSYM $(BUILD)/BTBridge-aptx.dSYM; fi
 	$(STRIP) $@/Contents/MacOS/BTBridge
 	codesign --force --sign "$(SIGN_ID)" $@
+	$(APTX_GEO_SET)
 
 # Developer tools.
 tools: $(BUILD)/caps $(BUILD)/tone $(BUILD)/reconnect
@@ -209,9 +314,11 @@ $(BUILD)/caps: tools/caps.m src/bluetooth/ClassicSession.m src/bluetooth/avdtp.c
 		-o $@ $(LDFLAGS) $(FRAMEWORKS)
 	$(STRIP) $@
 
-$(BUILD)/tone: tools/tone.m $(BLUETOOTH) $(CODEC) $(HEADERS) $(LDAC_LIB) $(TONE_APTX_SRCS) | $(BUILD)
+$(BUILD)/tone: tools/tone.m $(BLUETOOTH) $(CODEC) $(HEADERS) $(LDAC_LIB) $(TONE_APTX_SRCS) \
+		| $(BUILD) $(APTX_GEO)
 	$(CC) $(OBJCFLAGS) $(INCLUDES) $(TONE_APTX_CFLAGS) tools/tone.m $(BLUETOOTH) $(CODEC) $(TONE_APTX_SRCS) $(LDAC_LIB) -o $@ $(LDFLAGS) $(FRAMEWORKS) $(TONE_APTX_LIBS)
 	$(STRIP) $@
+	$(APTX_GEO_SET)
 
 $(BUILD)/reconnect: tools/reconnect.m | $(BUILD)
 	$(CC) $(OBJCFLAGS) $< -o $@ $(LDFLAGS) $(FRAMEWORKS) -framework IOBluetooth
@@ -254,8 +361,9 @@ $(BUILD)/test_codec_vtable: tests/test_codec_vtable.c src/codec/a2dp_codec.h src
 # separate target, `make test-aptx` (plan D-C'), and is not here yet. No $(FRAMEWORKS): the binary
 # pulls in no Obj-C, like the others.
 $(BUILD)/test_codec_aptx: tests/test_codec_aptx.c src/codec/aptx_rtp.c src/codec/aptx_rtp.h \
-		src/codec/a2dp_codec.h src/bluetooth/avdtp.h | $(BUILD)
-	$(CC) $(CFLAGS) $(INCLUDES) tests/test_codec_aptx.c src/codec/aptx_rtp.c -o $@ $(LDFLAGS)
+		src/codec/a2dp_codec.h src/bluetooth/avdtp.h | $(BUILD) $(APTX_GEO)
+	$(CC) $(CFLAGS) $(INCLUDES) $(APTX_H_FLAG) tests/test_codec_aptx.c src/codec/aptx_rtp.c -o $@ $(LDFLAGS)
+	$(APTX_GEO_SET)
 
 # What our own source endpoint advertises (spec 003 T5, plan D-G): avdtp_build_local_capability, the
 # twin of avdtp_build_set_configuration without the two SEID octets. It links the production LDAC
@@ -287,9 +395,10 @@ $(BUILD)/test_aptx_scale: tests/test_aptx_scale.c src/codec/aptx_scale.h src/cod
 # $(FRAMEWORKS): like the others, this binary pulls in no Obj-C.
 $(BUILD)/test_aptx_encode: tests/test_aptx_encode.c $(APTX_CODEC) src/codec/aptx_rtp.c \
 		src/codec/a2dp_codec_aptx.h src/codec/aptx_rtp.h src/codec/aptx_scale.h \
-		src/codec/a2dp_codec.h src/codec/a2dp_codec.c src/bluetooth/avdtp.h | $(BUILD)
-	$(CC) $(CFLAGS) $(INCLUDES) $(FFMPEG_CFLAGS) $(APTX_N_FLAG) tests/test_aptx_encode.c $(APTX_CODEC) \
+		src/codec/a2dp_codec.h src/codec/a2dp_codec.c src/bluetooth/avdtp.h | $(BUILD) $(APTX_GEO)
+	$(CC) $(CFLAGS) $(INCLUDES) $(FFMPEG_CFLAGS) $(APTX_N_FLAG) $(APTX_H_FLAG) tests/test_aptx_encode.c $(APTX_CODEC) \
 		src/codec/a2dp_codec.c src/codec/aptx_rtp.c -o $@ $(LDFLAGS) $(FFMPEG_LIBS)
+	$(APTX_GEO_SET)
 
 # Retry policy for the media-channel open (spec 008 REQ-2). Links avdtp.c for
 # avdtp_channel_open_retryable, the same function ClassicSession.m's open loop calls.
@@ -355,6 +464,13 @@ test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden $(BUILD)/test_codec_vtable 
 # `make tools` and the app stay incremental. Deleting first also means a refused compile leaves no
 # older binary behind to run: the next direct ./test_aptx_encode then fails loudly instead of measuring
 # the previous N.
+#
+# APTX_H (spec 010 T4) rides the same path, and the guard above is now belt-and-braces rather than the
+# only one: the stamp's parse-time removal deletes $(BUILD)/test_aptx_encode whenever the (H, N) asked for
+# differs from the pair it was last built at, so a changed H alone rebuilds it.
+# The rm -f stays anyway because the stamp cannot provide the second half of what removal does - after a
+# refused compile (APTX_H=13, say) no older binary is left on disk for a direct ./test_aptx_encode to
+# run and report as this knob's result.
 test-aptx:
 	@if [ "$(HAVE_FFMPEG)" != "1" ]; then \
 		echo 'FAIL: libavcodec not found — install ffmpeg (pkg-config libavcodec)'; \
@@ -372,15 +488,18 @@ test-aptx:
 # No rm -f needed here, unlike test-aptx: this recipe calls the compiler itself rather than delegating
 # to a file target, so nothing can report "is up to date." and the binary cannot predate the APTX_N on
 # the command line. Keep it that way if you edit it - turning it into a prerequisite would reintroduce
-# the warm-tree trap the removal above exists to close.
+# the warm-tree trap the removal above exists to close. The APTX_GEO_SET line sits between the compile
+# and the run for the same reason it does in test-asan below: this binary is one of the stamped
+# artifacts, and a suite that fails at H = 12 must not erase the record of a build that happened.
 test-aptx-asan:
 	@if [ "$(HAVE_FFMPEG)" != "1" ]; then \
 		echo 'FAIL: libavcodec not found — install ffmpeg (pkg-config libavcodec)'; \
 		exit 1; \
 	fi
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
-		$(FFMPEG_CFLAGS) $(APTX_N_FLAG) tests/test_aptx_encode.c $(APTX_CODEC) src/codec/a2dp_codec.c \
+		$(FFMPEG_CFLAGS) $(APTX_N_FLAG) $(APTX_H_FLAG) tests/test_aptx_encode.c $(APTX_CODEC) src/codec/a2dp_codec.c \
 		src/codec/aptx_rtp.c -o $(BUILD)/test_aptx_encode_asan $(FFMPEG_LIBS)
+	$(APTX_GEO_SET)
 	./$(BUILD)/test_aptx_encode_asan
 
 # All seven tests under ASan/UBSan. The golden variant matters because its localCapabilities
@@ -416,9 +535,11 @@ test-asan: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h tests/
 	./$(BUILD)/test_codec_vtable_asan
 	# The aptX config selection writes one octet into a caller buffer, and several of its rows hand
 	# it a NULL out/out_len or a zero capacity - so this variant is what proves no store happens on
-	# those paths. Still no libavcodec: aptx_rtp.c links none.
+	# those paths. Still no libavcodec: aptx_rtp.c links none. The H knob is threaded here too, so an
+	# APTX_H=12 sanitizer run exercises the header block this suite otherwise never compiles.
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
-		tests/test_codec_aptx.c src/codec/aptx_rtp.c -o $(BUILD)/test_codec_aptx_asan
+		$(APTX_H_FLAG) tests/test_codec_aptx.c src/codec/aptx_rtp.c -o $(BUILD)/test_codec_aptx_asan
+	$(APTX_GEO_SET)
 	./$(BUILD)/test_codec_aptx_asan
 	# The advertisement builder stores its element with unchecked out[n++] writes and a memcpy of the
 	# information bytes, and the harness then hands those same octets to avdtp_parse_codec, whose own

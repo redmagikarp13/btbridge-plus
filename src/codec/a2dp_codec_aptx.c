@@ -358,7 +358,7 @@ const a2dp_codec_vtable a2dp_codec_aptx = {
     .vendor_codec_id = A2DP_CODEC_APTX,    // avdtp.h:50, 0x0001
     .frames_per_call = APTX_FRAME_SAMPLES, // aptx_rtp.h, 256 samples per channel
     .min_media_mtu = APTX_RTP_MIN_MTU,     // aptx_rtp.h: plan D-B, the packet must fit whole
-    .max_packet = APTX_RTP_MAX_PACKET,     // aptx_rtp.h: 12 + 0 + 1*256 (H = 0, N = 1)
+    .max_packet = APTX_RTP_MAX_PACKET,     // aptx_rtp.h: H + 0 + N*256 = 0 + 256 at the default H,N
     .max_config_len = APTX_MAX_CONFIG_LEN, // aptx_rtp.h, one octet
     .matches = a2dp_codec_match_ids,
     .select_config = aptx_select_config, // delegates to aptx_config_select, with the I3 gate

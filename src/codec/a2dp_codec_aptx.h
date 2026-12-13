@@ -32,11 +32,11 @@
 // --- packet geometry ---------------------------------------------------------
 // No geometry constant is defined here any more. Spec 003 T4 moved them to src/codec/aptx_rtp.h,
 // where they belong by plan D-I, and this adapter reads them from there: APTX_FRAMES_PER_PACKET (the
-// build knob), APTX_RTP_HEADER_BYTES (12; a knob of its own that gates the header octets
-// aptx_rtp_put() writes, so the adapter's pktbuf window and its pkt->data offset follow it),
-// APTX_PAYLOAD_HEADER_BYTES (0) and APTX_RTP_MAX_PACKET (12 + 0 + N*256). Defining APTX_ENC_* copies
-// of them here was T3's temporary bridge, and two owners of one constant is exactly what it was
-// borrowing against.
+// build knob), APTX_RTP_HEADER_BYTES (0 at the default; a knob of its own that gates the header
+// octets aptx_rtp_put() writes, so the adapter's pktbuf window and its pkt->data offset follow it),
+// APTX_PAYLOAD_HEADER_BYTES (0) and APTX_RTP_MAX_PACKET (H + 0 + N*256, i.e. 256 at the default).
+// Defining APTX_ENC_* copies of them here was T3's temporary bridge, and two owners of one constant
+// is exactly what it was borrowing against.
 //
 // The packet this adapter hands back is written by aptx_rtp_put() in src/codec/aptx_rtp.c, so the
 // octets are that file's decision too; this one only decides when to call it and what to put in the
