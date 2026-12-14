@@ -676,6 +676,15 @@ skywalk-probe: $(SKYWALK_PROBE)
 $(SKYWALK_PROBE): tools/skywalk_probe.m | $(BUILD)
 	$(CC) $(OBJCFLAGS) -o $@ $< -framework Foundation -framework IOKit
 
+# Spec 009 T1 (gate F0b): does the stored BR/EDR link key belong to us too, or only to the
+# system's own client? Isolated for the same reason as the probe above, and because it reads
+# a keychain: it is built only on demand and never by `make`, `make tools` or `make test:`.
+# It prints no secret by construction (accounts are hashed, key material is hidden).
+LINKKEY_PROBE = build/release/linkkey-probe
+linkkey-probe: $(LINKKEY_PROBE)
+$(LINKKEY_PROBE): tools/linkkey_probe.m | $(BUILD)
+	$(CC) $(OBJCFLAGS) -o $@ $< -framework Foundation -framework Security
+
 # Unpaced throughput probe with a stall deadline (see tools/burst.m). Diagnostic only: not part
 # of `all`, `tools` or `test:`, because it deliberately writes faster than real time.
 burst: $(BUILD)/burst
