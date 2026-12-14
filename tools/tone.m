@@ -12,6 +12,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach_time.h> // spec 011 T3: mach_absolute_time + mach_wait_until, the absolute clock and wait
 #include <math.h>
 #include <stdlib.h>
 #include <poll.h>
@@ -23,7 +24,8 @@
 #import "A2DPLink.h"
 #import "ClassicSession.h"
 #include "a2dp_codec.h"
-#include "media_tx.h" // src/engine: send-queue cap + counters, used here for the cap (spec 011 REQ-1)
+#include "media_tx.h" // src/engine: send-queue cap, absolute deadlines and counters; the tone uses
+                      // all three (spec 011 REQ-1 cap, REQ-4 deadline pacing and drop policy)
 
 // The aptX adapter drags in <libavcodec/*>, so it is compiled only into a tone that linked FFmpeg
 // (spec 003 plan D-C': a machine without pkg-config libavcodec still builds this tool, LDAC-only).
@@ -67,16 +69,53 @@ static double now(void) {
     return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
+// 011-T3CLK-BEGIN: the pacing clock and the absolute wait, sed-extracted verbatim by the T3 drop-case
+// harness so it runs THESE bytes, not a copy that could drift.
+//
+// Spec 011 T3 (REQ-4) needs integer microseconds and an ABSOLUTE wait. Chosen primitive:
+// mach_wait_until over mach_absolute_time. macOS has no clock_nanosleep, and usleep()/nanosleep()
+// take a relative duration -- a relative sleep is exactly the shape that let the old pacing
+// re-base "next write = now + factor * period" on the current instant every packet. The two
+// timebase factors convert ticks <-> nanoseconds and are read once, on first use.
+static uint64_t tbNumer = 0, tbDenom = 1;
+
+static uint64_t nowUs(void) {
+    if (tbNumer == 0) {
+        mach_timebase_info_data_t tb;
+        mach_timebase_info(&tb);
+        tbNumer = tb.numer;
+        tbDenom = tb.denom;
+    }
+    // ticks -> ns -> us. Safe multiply order for this tool: uptime ticks are seconds times the
+    // tick rate, and even a run measured in days stays far from 2^64 through ns.
+    return mach_absolute_time() * tbNumer / tbDenom / 1000ULL;
+}
+
+// Sleep until an absolute microsecond deadline (from the same clock as nowUs). Returns
+// immediately in the past; saturates instead of wrapping for the absurd UINT64_MAX deadline
+// media_tx_deadline_us can hand back, which means "not due this side of the heat death".
+static void waitUntilUs(uint64_t deadlineUs) {
+    if (tbNumer == 0) (void)nowUs(); // prime the timebase before the us-to-ticks conversion
+    uint64_t ticks;
+    if (deadlineUs > UINT64_MAX / (1000ULL * tbDenom)) ticks = UINT64_MAX;
+    else ticks = deadlineUs * 1000ULL * tbDenom / tbNumer;
+    mach_wait_until(ticks);
+}
+// 011-T3CLK-END
+
 // Streams the tone until `seconds` pass or the headphones end the stream, driving every codec through
 // the vtable: encode() hands back one media packet per call (or 0 while a codec primes, or -1 to stop),
 // and the write spacing comes from the codec's own geometry rather than from a byte of the packet we
 // just built (spec 003 D-H).
 //
-// Two properties matter and neither was true before: the socket is non-blocking with a stall deadline,
-// so a wedged sink becomes a named error instead of a hang; and audio is produced at real time but
-// never dropped when a write is late -- we keep catching up (bounded by `maxLead`, so a long stall
-// cannot turn into an unbounded backlog). The sink appears to need real-time pacing to decode, so
-// bursting faster than real time is not an option.
+// Two properties matter: the socket is non-blocking with a stall deadline, so a wedged sink becomes
+// a named error instead of a hang; and since spec 011 T3 the write side paces by ABSOLUTE deadlines
+// (REQ-4) -- a packet not accepted by its deadline plus the named lateness budget is dropped and
+// counted (media_tx.h dropped_late/worst_lateness_us), never chased with a second write, because
+// chasing is what rebuilt the queue the send cap removes. The production side is unchanged here:
+// legacy lead/maxLead still bound how far ahead audio is generated, and the maxLead cut is still
+// the production discard. The sink appears to need real-time pacing to decode, so bursting faster
+// than real time is not an option.
 static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec *e, int rate, double seconds) {
     float pcm[2 * TONE_MAX_FRAMES];
     // Sized to hold the padding path, not just one codec's cap: BTBRIDGE_PAD_TO_MTU can pad an LDAC
@@ -140,18 +179,11 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
     const int noBurst = getenv("BTBRIDGE_NO_BURST") != NULL;
     const double lead = noBurst ? 0.016 : 0.300;      // keep this much audio ahead of real time
     const double maxLead = noBurst ? 0.064 : 1.000;   // never buffer more than this; beyond it we are only late
-    const double stallLimit = 2.0;  // seconds without progress before we call it a stall
-    double minNextWrite = 0;
-
-    // Does this codec report a per-packet frame count in the packet, or is the span a fixed constant?
-    // LDAC writes one at pkt[12] (src/codec/ldac_rtp.c:90); aptX classic has no payload header and no
-    // count octet (the APTX_PAYLOAD_HEADER_BYTES block of src/codec/aptx_rtp.h), so octet 12 of an aptX
-    // packet is audio -- reading it would make the pace depend on frame content, which is the E23
-    // defect D-H exists to prevent. The flag only exists where the aptX adapter was compiled in;
-    // without FFmpeg the only codec is LDAC.
-#ifdef BTBRIDGE_HAVE_APTX
-    int isAptx = (codec == &a2dp_codec_aptx);
-#endif
+    const double stallLimit = 2.0;  // seconds without any accepted packet before we call it a dead socket
+    if (rate <= 0) { // the deadline period is integer µs arithmetic on rate; refuse the divide by zero here
+        fprintf(stderr, "FAIL: invalid rate %d\n", rate);
+        return NO;
+    }
 
     double phase = 0, phaseR = 0, step = 2 * M_PI * 440 / rate;
     const int split = getenv("TONE_SPLIT") != NULL;
@@ -169,10 +201,18 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
         }
         printf("streaming real audio from %s (f32le interleaved stereo, %d Hz)\n", pcmpath, rate);
     }
-    long framesSent = 0, packets = 0, bytes = 0, eagains = 0;
-    long blocksTotal = 0;  // sum of the per-packet frame-block count, for the geometry-derived summary
+    long framesSent = 0, bytes = 0;
+    long blocksTotal = 0;  // sum of the per-packet encode-call counts, for the geometry-derived summary
     uint32_t ditherState = 0;
-    double worstStall = 0, t0 = now();
+    double t0 = now();               // legacy wall clock: the untouched production pacing (lead/maxLead)
+    // Deadline pacing state (spec 011 REQ-4). t0Us is the single epoch every slot is measured from;
+    // slot is the packet index k, advanced exactly once per packet whether it was emitted or dropped;
+    // callsSinceEmit follows the engine's counter contract (src/engine/engine_pacing.h:21-22):
+    // incremented on EVERY encode() call and reset on every emission, so at an emission it is >= 1;
+    // lastAcceptUs anchors the dead-socket detector (progress = the queue took a whole packet).
+    const uint64_t t0Us = nowUs();
+    uint64_t slot = 0, lastAcceptUs = t0Us;
+    int callsSinceEmit = 0;
     while (now() - t0 < seconds && !link.interrupted) {
         double due = (now() - t0 + lead) * rate;
         if (framesSent > (now() - t0 + maxLead) * rate) { // too far behind to catch up: drop the gap
@@ -213,9 +253,26 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
             for (int i = 0; i < 2 * codec->frames_per_call; i++) peak = fmaxf(peak, fabsf(pcm[i]));
             if (peak < 1e-6f) applySilenceKeepaliveDither(pcm, 2 * codec->frames_per_call, &ditherState);
             framesSent += codec->frames_per_call;
+            callsSinceEmit++; // engine contract (engine_pacing.h:21-22): EVERY call counts, including
+                              // the one that emits. Counting only the n == 0 calls would leave the
+                              // counter at 0 for a codec that emits on most calls and zero the period.
             int n = codec->encode(e, pcm, pkt, sizeof pkt);
             if (n < 0) { fprintf(stderr, "FAIL: %s encoder error\n", codec->name); return NO; }
             if (n == 0) continue;  // still buffering (aptX primes for its first frames): not an error
+
+            // Frames this packet spans, in units of one encode() call: the call count since the last
+            // emission replaces the frame-count-octet sniff entirely (spec 011 REQ-4; spec 010 REQ-3
+            // deleted the engine's equivalent). Measured against the wire for LDAC 48 kHz at all three
+            // qualities, every emission, counter == the sniffed octet (T3 blocks-equivalence run), so
+            // blocksTotal and the cadence summary are identical to the old runs. For aptX no special
+            // case is needed either: after priming the adapter emits one packet per call, so the
+            // counter sits at exactly 1 on every steady-state emission, the value
+            // APTX_FRAMES_PER_PACKET carried; its first emission additionally counts the priming calls
+            // (measured 4), which is the engine's own contract and is where the pacing clock really
+            // stands. The wire is never read -- the E23 defect class spec 003 D-H exists to prevent
+            // stays closed.
+            int blocks = callsSinceEmit; // >= 1 by construction; no clamp needed
+            callsSinceEmit = 0;
 
             // Measurement gate, off by default. The media fd is a SOCK_STREAM, so bluetoothd -- not
             // us -- decides where the L2CAP SDUs are cut. A write of exactly outMTU bytes becomes
@@ -247,109 +304,142 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
                             tx.cap_effective, toWrite);
                     return NO;
                 }
-            } else if (tx.cap_effective != toWrite) {
-                // The written length moved after the cap went on (a codec whose packet size varies, or
-                // a BTBRIDGE_PAD_TO_MTU value under a packet that changed length). Re-apply before the
-                // write, because the standing cap describes the old length only.
-                //
-                // Deliberately not the same test as the first cap: by now the queue may still hold the
-                // previous packet, and a setsockopt on this kernel reserves space on top of what is
-                // queued, so the read-back comes back queued+asked (measured: 673 in flight, ask 700,
-                // read 1373). Only a shortfall can mean a clamp, and the value we keep is the confirmed
-                // length rather than the inflated reading -- keeping the reading would make every later
-                // packet look like another length change and re-cap forever.
-                size_t req = 0, eff = 0;
-                if (media_tx_cap_apply(fd, toWrite, &req, &eff) != 0) {
-                    fprintf(stderr, "FAIL: could not re-cap the media socket at %zu bytes: %s\n",
-                            toWrite, strerror(errno));
-                    return NO;
-                }
-                if (eff < toWrite) {
-                    fprintf(stderr, "FAIL: tx cap not applied (effective %zu != %zu)\n", eff, toWrite);
-                    return NO;
-                }
-                tx.cap_requested = req;
-                tx.cap_effective = toWrite;
-                // Paired exactly as src/engine/media_tx.h pairs them: the one packet that crossed the
-                // change is not trustworthy even though all of it went out in one syscall, so a re-cap
-                // adds one to both counters and `splits - recaps` stays the only real division signal.
-                tx.recaps++;
-                tx.splits++;
             }
-
-            if (noBurst && minNextWrite > 0) {
-                double waitSec = minNextWrite - now();
-                if (waitSec > 0) usleep((useconds_t)(waitSec * 1e6));
-            }
-            size_t off = 0;
-            double stallStart = now();
-            while (off < toWrite) {
-                ssize_t w = write(fd, pkt + off, toWrite - off);
-                if (w > 0) { off += (size_t)w; continue; }
-                if (w < 0 && errno == EINTR) continue;
-                if (w < 0 && errno == EAGAIN) {
-                    eagains++;
-                    struct pollfd p = {fd, POLLOUT, 0};
-                    poll(&p, 1, 100);
-                    double waited = now() - stallStart;
-                    if (waited > worstStall) worstStall = waited;
-                    if (waited > stallLimit) {
-                        fprintf(stderr, "FAIL: the media socket stopped accepting audio for %.0f ms\n", waited * 1000);
+            // The manual re-cap branch T2 kept here is gone: routing the write through
+            // media_tx_write_packet makes the header the one owner of the re-cap policy (it re-caps
+            // itself when cap_effective != len and books the paired recaps/splits exactly the way the
+            // deleted block did -- see the note at the bottom of this loop). Only the FIRST cap
+            // stays here, because REQ-1 is a promise about this call site: stop before the first
+            // byte when the empty-queue read-back disagrees with the packet.
+            // 011-T3-BEGIN: cap-decision + deadline pacing + bounded send, sed-extracted verbatim
+            // by the T3 drop-case harness into its build. Variables it needs from the
+            // caller: fd, tx, pkt, toWrite, blocks, rate, noBurst, stallLimit, t0Us, and the running
+            // state slot / lastAcceptUs / bytes / blocksTotal.
+            {
+                // Pacing (spec 011 REQ-4, D-D): packet slot k is due at the ABSOLUTE deadline
+                // t0 + k * period, period = blocks * frames_per_call / rate in integer microseconds.
+                // No now() in the formula and no factor: the removed minNextWrite re-based itself on
+                // the current instant every packet and ran 18 % ahead of wall-clock time, which is
+                // the mechanism that rebuilt the queue the cap removes. The arithmetic belongs to
+                // media_tx_deadline_us (T1), saturation guard included; this file only hands it the
+                // slot index and the integer period.
+                const uint64_t periodUs = (uint64_t)blocks * (uint64_t)codec->frames_per_call
+                                          * 1000000ULL / (uint64_t)rate;
+                // slot advances once per packet, emitted OR dropped, and never repeats: two packets
+                // can never share a slot because the index only moves forward and the header refuses
+                // any offer at or before the last deadline it closed (media_tx.h, slot_closed).
+                // Closed-form precondition (kept, not accumulated): every geometry measured emits a
+                // fixed blocks count at a fixed quality (LDAC q0/q1/q2 = 2/3/6, aptX after priming 1),
+                // and the slot++ above keeps the index at one step per packet, so deadline(k) is
+                // strictly increasing. A codec that changed blocks mid-run would need accumulation
+                // (due += period) instead: a shrink eventually makes deadline(k) <= deadline(k-1)
+                // (k*epsilon >= 1 periods), and the header would drop the packet as slot_closed,
+                // reading geometry as congestion.
+                slot++;
+                const uint64_t deadlineUs = media_tx_deadline_us(t0Us, slot, periodUs);
+                // Absolute wait, noBurst only: the legacy path keeps its lead/maxLead production
+                // pacing and relies on the cap plus the bounded send loop below (the default flip
+                // is T4's). waiting on a deadline in the past returns immediately, so a producer
+                // that fell behind never sleeps its way deeper.
+                if (noBurst) waitUntilUs(deadlineUs);
+                // Lateness policy, named: MEDIA_TX_LATENESS_BUDGET_PACKETS periods past the deadline
+                // (default 1, src/engine/media_tx.h:50; REQ-4 first sketched this under the name
+                // kLatenessBudgetPackets and the spec adopted the header constant). The EAGAIN loop
+                // is bounded by THIS packet's deadline + budget, not by "spin until it fits": past
+                // that instant media_tx_write_packet discards the packet itself -- dropped_late++,
+                // worst_lateness_us, the socket not touched -- and the loop moves on. The clock
+                // advances with the slots; the stream follows the packet due at the current instant
+                // instead of chasing one already past. stallLimit keeps its old job and only that
+                // one: a socket that has accepted NOTHING for 2 s is dead, named as a FAIL.
+                // Ordinary EAGAIN within the budget is pacing, not an error.
+                size_t off = 0;
+                int dropped = 0;
+                for (;;) {
+                    media_tx_result r = media_tx_write_packet(fd, pkt + off,
+                                                              tx.pending ? tx.pending : toWrite - off,
+                                                              deadlineUs, periodUs, nowUs(), &tx);
+                    if (r == MEDIA_TX_ACCEPTED) break;
+                    if (r == MEDIA_TX_SHORT) { // POSIX-allowed, never measured on this kernel: owe
+                        off = toWrite - tx.pending;  // exactly tx.pending more bytes of this packet
+                        continue;                    // and nothing else (the header refuses a length change)
+                    }
+                    if (r == MEDIA_TX_DROPPED_LATE) { dropped = 1; break; }
+                    if (r == MEDIA_TX_EAGAIN) {
+                        uint64_t nu = nowUs();
+                        if ((double)(nu - lastAcceptUs) / 1e6 > stallLimit) {
+                            fprintf(stderr, "FAIL: the media socket stopped accepting audio for %.0f ms\n",
+                                    (double)(nu - lastAcceptUs) / 1000.0);
+                            return NO;
+                        }
+                        struct pollfd p = {fd, POLLOUT, 0};
+                        // Timeout rule: the remaining budget in ms capped at the 100 ms tick,
+                        // and 0 once the budget instant has passed -- a passed instant is retried
+                        // immediately, so the drop is decided at deadline + budget plus wake
+                        // jitter, never up to a full poll tick after the instant.
+                        uint64_t budget = (uint64_t)MEDIA_TX_LATENESS_BUDGET_PACKETS * periodUs;
+                        uint64_t limit = deadlineUs > UINT64_MAX - budget ? UINT64_MAX : deadlineUs + budget;
+                        uint64_t remMs = nu < limit ? (limit - nu) / 1000ULL : 0;
+                        int ms = remMs < 100ULL ? (int)remMs : 100;
+                        poll(&p, 1, ms);
+                        continue;
+                    }
+                    if (r == MEDIA_TX_CAP_MISMATCH) {
+                        // A re-cap the socket clamped below one packet: the queue is unbounded again,
+                        // the same state the first cap refuses to enter, so the run stops with the
+                        // same named failure (no syscall failed -- errno is the header's ERANGE).
+                        fprintf(stderr, "FAIL: tx cap not applied (re-cap read back short: %s)\n",
+                                strerror(errno));
                         return NO;
                     }
-                    continue;
+                    fprintf(stderr, "FAIL: write on the media socket: %s\n", strerror(errno));
+                    return NO;
                 }
-                fprintf(stderr, "FAIL: write on the media socket: %s\n", strerror(errno));
-                return NO;
+                if (!dropped) {
+                    bytes += (long)toWrite;
+                    blocksTotal += blocks; // emitted packets only: the summary describes packets the
+                                           // queue actually took, same accounting basis as before T3
+                    lastAcceptUs = nowUs();
+                }
             }
-            packets++;
-            bytes += (long)toWrite;
+            // 011-T3-END
 
-            // Frames this packet carries, in units of one encode() call's worth. LDAC reads its own
-            // frame-count octet; aptX uses the fixed APTX_FRAMES_PER_PACKET the packetiser was built
-            // with, so the spacing never depends on payload content (spec 003 D-H, E23).
-            int blocks;
-#ifdef BTBRIDGE_HAVE_APTX
-            blocks = isAptx ? APTX_FRAMES_PER_PACKET : (pkt[12] & 0x0f);
-#else
-            blocks = pkt[12] & 0x0f;
-#endif
-            if (blocks < 1) blocks = 1;
-            blocksTotal += blocks;
-
-            // (The drain loop that used to sit here is gone: it polled this socket's queued-byte count,
-            // which reports 0 on a stream socketpair no matter how much is queued, so it waited for
-            // nothing. The one-packet send cap applied above is what keeps a second packet out of the
-            // queue, and it needs no polling. The ledger, stated as it actually stands: the write
-            // above is a plain write(), not media_tx_write_packet, so the only header counters this
-            // file moves today are the re-cap's tx.recaps/tx.splits pair; dropped late and worst
-            // lateness never move here, because this tool pursues through maxLead instead of
-            // discarding. That pair is recorded but not printed yet -- spec 011 gives the printing to
-            // the task that rewrites the summary -- and the header's full account arrives when the
-            // send goes through media_tx_write_packet.)
-            if (noBurst) {
-                minNextWrite = now() + 0.85 * ((double)blocks * codec->frames_per_call / rate);
-            }
+            // The ledger, as it actually stands after T3 (this replaces the T2 note, whose last
+            // sentences the rewrite of the send path made false): every media byte now goes through
+            // media_tx_write_packet, so the header owns the counters -- recaps and the splits they
+            // pair with (the deleted manual re-cap block and the header's branch book the same
+            // crossing packet the same way), eagain, worst_stall_us, and the drop ledger
+            // dropped_late / worst_lateness_us. Unlike the T2 era, dropped_late and worst_lateness
+            // DO move here: a packet past deadline + MEDIA_TX_LATENESS_BUDGET_PACKETS periods is
+            // discarded, counted, and the clock moves on -- this tool no longer pursues. The
+            // per-counter summary print is T4's (REQ-5); packet= below is the T2 line.
         }
         usleep(noBurst ? 500 : 1000);
     }
     if (pcmf) fclose(pcmf);
     double elapsed = now() - t0;
-    printf("sent %ld packets in %.2f s, %.1f pkt/s, %.0f kbps (EAGAIN %ld, worst stall %.0f ms)%s\n",
-           packets, elapsed, packets / elapsed, bytes * 8 / 1000.0 / elapsed, eagains, worstStall * 1000,
+    // Counters come from the header struct now (media_tx_write_packet books them): tx.packets is
+    // the accepted count the old local `packets` held, tx.eagain the old `eagains`, and
+    // tx.worst_stall_us the deadline-to-attempt gap the old hand-timed `worstStall` approximated.
+    // dropped_late / worst_lateness_us are booked too; printing them per-counter is T4's summary
+    // rewrite (REQ-5).
+    printf("sent %llu packets in %.2f s, %.1f pkt/s, %.0f kbps (EAGAIN %llu, worst stall %.0f ms)%s\n",
+           (unsigned long long)tx.packets, elapsed, tx.packets / (elapsed > 0 ? elapsed : 1e-9),
+           bytes * 8 / 1000.0 / elapsed, (unsigned long long)tx.eagain,
+           (double)tx.worst_stall_us / 1000.0,
            link.interrupted ? " (headphones ended the stream)" : "");
     // spec 011 REQ-1: report the length that governed the send cap, which is the bytes written
-    // (toWrite) rather than the codec's raw encode() return. BTBRIDGE_PAD_TO_MTU (lines 224-231)
-    // raises toWrite above the codec length; media_tx_cap_apply was called with that padded value,
-    // so cap_effective names the padded length. Omit the line when no packet was sent: the cap was
-    // never established, and a zero-byte "cap" would be a claim the socket never made.
+    // (toWrite) rather than the codec's raw encode() return. BTBRIDGE_PAD_TO_MTU (the pad comment
+    // above) raises toWrite above the codec length; media_tx_cap_apply was called with that padded
+    // value, so cap_effective names the padded length. Omit the line when no packet was sent: the
+    // cap was never established, and a zero-byte "cap" would be a claim the socket never made.
     if (tx.cap_effective > 0) printf("packet=%zu\n", tx.cap_effective);
     // The reference real-time rate for the geometry we just ran, derived from the same constants the
     // pacing used instead of a hard-coded figure: packets per second is the sample rate divided by the
-    // average frames per packet (frames_per_call * blocks). LDAC varies with bitrate (its octet moves),
-    // aptX classic is fixed -- for it this lands on 187.5 pkt/s at N=1 and 62.5 at N=3 (spec 003 D-B).
-    double avgFramesPerPkt = packets > 0 ? (double)blocksTotal * codec->frames_per_call / packets
-                                         : (double)codec->frames_per_call;
+    // average frames per packet (frames_per_call * blocks), with blocks the encode-call count of each
+    // packet. LDAC varies with bitrate (its per-packet block count does), aptX classic is fixed --
+    // for it this lands on 187.5 pkt/s at N=1 and 62.5 at N=3 (spec 003 D-B).
+    double avgFramesPerPkt = tx.packets > 0 ? (double)blocksTotal * codec->frames_per_call / (double)tx.packets
+                                            : (double)codec->frames_per_call;
     printf("real time at this geometry is ~%.1f pkt/s (avg %.0f frames/packet, %s)\n",
            rate / avgFramesPerPkt, avgFramesPerPkt, codec->name);
     if (split) printf("TONE_SPLIT: 440 Hz in the left channel, 880 Hz in the right\n");
