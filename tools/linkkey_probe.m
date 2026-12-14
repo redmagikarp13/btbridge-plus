@@ -304,8 +304,11 @@ int main(int argc, const char **argv) {
                 printf("target account: sha256/%lu:%s (the address itself is not repeated here)\n",
                        (unsigned long)target.length, [wantDigest UTF8String]);
             }
-        BOOL onlyMatch = NO;
-        for (int i = 1; i < argc; i++) if (strcmp(argv[i], "--only-match") == 0) onlyMatch = YES;
+        // Default is one dialog per run, not one per paired device: the first version of this probe
+// enumerated four devices and read each one's secret, which produced eight SecurityAgent
+// windows in a row for the operator. Opt out with --all-items.
+BOOL onlyMatch = YES;
+        for (int i = 1; i < argc; i++) if (strcmp(argv[i], "--all-items") == 0) onlyMatch = NO;
         outHitPtr = &targetFound;
         for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
             NSInteger count = 0;
@@ -324,8 +327,8 @@ int main(int argc, const char **argv) {
             if (st == errSecSuccess) { anySuccess = YES; if (count > best) best = count; }
         }
 
-        readEachAccount(nil, wantDigest, onlyMatch);
-        if (!onlyMatch) readEachAccount(@"com.apple.bluetooth", wantDigest, onlyMatch);
+        readEachAccount(nil, wantDigest, onlyMatch);   // the access-group variant is skipped on purpose:
+        // it is the SAME four items, so repeating it would ask the operator again for nothing.
 
         printf("\nTARGET\n");
         if (wantDigest != nil)
