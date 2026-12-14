@@ -23,6 +23,7 @@
 #import "A2DPLink.h"
 #import "ClassicSession.h"
 #include "a2dp_codec.h"
+#include "media_tx.h" // src/engine: send-queue cap + counters, used here for the cap (spec 011 REQ-1)
 
 // The aptX adapter drags in <libavcodec/*>, so it is compiled only into a tone that linked FFmpeg
 // (spec 003 plan D-C': a machine without pkg-config libavcodec still builds this tool, LDAC-only).
@@ -116,6 +117,20 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
     } else {
         printf("media socket: SO_TYPE unavailable (%s)\n", strerror(errno));
     }
+    // One media packet in the send queue, bounded by capacity instead of by waiting for the queue to
+    // look empty. The fd is a SOCK_STREAM (line above), and the signals that would let us watch the
+    // queue on it are blind here: the queued-byte socket options and FIONREAD on our own fd all report
+    // 0 with kilobytes still queued, because in a stream socketpair the data lives in the peer's buffer
+    // (measured, src/engine/media_tx.h) -- so the drain loop this replaces never once saw a byte and
+    // paced nothing. The bound that does hold without timing is SO_SNDBUF = the length we write: the
+    // next packet then cannot be queued at all, and the non-blocking write below returns EAGAIN with 0
+    // bytes taken (measured here with a non-blocking socketpair: capped at 673 the second write returns
+    // EAGAIN with 673 queued; uncapped, both writes are taken and 1346 sit in the queue). The cap is
+    // applied to the length actually written (so a BTBRIDGE_PAD_TO_MTU run is capped at the padded
+    // length, not at what the codec returned), on the first packet that has one, before any byte goes
+    // out -- and an empty queue is the only place a read-back is unambiguous, which is why that first
+    // cap is the one judged for exact agreement.
+    media_tx_counts tx = {0};
     // Measured on this sink: with a 40 ms lead the socket went idle between packets and stalled
     // for 1010 ms; unpaced it never idled and stalled at most 135 ms. So keep a real-time-rate
     // stream but always have packets ready: 300 ms ahead, at most 1 s buffered.
@@ -154,10 +169,10 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
         }
         printf("streaming real audio from %s (f32le interleaved stereo, %d Hz)\n", pcmpath, rate);
     }
-    long framesSent = 0, packets = 0, bytes = 0, eagains = 0, drainedLate = 0;
+    long framesSent = 0, packets = 0, bytes = 0, eagains = 0;
     long blocksTotal = 0;  // sum of the per-packet frame-block count, for the geometry-derived summary
     uint32_t ditherState = 0;
-    double worstStall = 0, drainWait = 0, t0 = now();
+    double worstStall = 0, t0 = now();
     while (now() - t0 < seconds && !link.interrupted) {
         double due = (now() - t0 + lead) * rate;
         if (framesSent > (now() - t0 + maxLead) * rate) { // too far behind to catch up: drop the gap
@@ -216,6 +231,52 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
                 }
             }
 
+            if (tx.cap_requested == 0) {
+                // First packet, empty queue: the one place where the read-back means what it says. A
+                // socket that will not come back at exactly the length we are about to write is a
+                // queue we cannot bound, so this run stops here rather than streaming into it.
+                if (media_tx_cap_apply(fd, toWrite, &tx.cap_requested, &tx.cap_effective) != 0) {
+                    fprintf(stderr, "FAIL: could not cap the media socket at %zu bytes: %s\n",
+                            toWrite, strerror(errno));
+                    return NO;
+                }
+                printf("tx cap: requested %zu, effective %zu, packet %zu\n",
+                       tx.cap_requested, tx.cap_effective, toWrite);
+                if (tx.cap_effective != toWrite) {
+                    fprintf(stderr, "FAIL: tx cap not applied (effective %zu != %zu)\n",
+                            tx.cap_effective, toWrite);
+                    return NO;
+                }
+            } else if (tx.cap_effective != toWrite) {
+                // The written length moved after the cap went on (a codec whose packet size varies, or
+                // a BTBRIDGE_PAD_TO_MTU value under a packet that changed length). Re-apply before the
+                // write, because the standing cap describes the old length only.
+                //
+                // Deliberately not the same test as the first cap: by now the queue may still hold the
+                // previous packet, and a setsockopt on this kernel reserves space on top of what is
+                // queued, so the read-back comes back queued+asked (measured: 673 in flight, ask 700,
+                // read 1373). Only a shortfall can mean a clamp, and the value we keep is the confirmed
+                // length rather than the inflated reading -- keeping the reading would make every later
+                // packet look like another length change and re-cap forever.
+                size_t req = 0, eff = 0;
+                if (media_tx_cap_apply(fd, toWrite, &req, &eff) != 0) {
+                    fprintf(stderr, "FAIL: could not re-cap the media socket at %zu bytes: %s\n",
+                            toWrite, strerror(errno));
+                    return NO;
+                }
+                if (eff < toWrite) {
+                    fprintf(stderr, "FAIL: tx cap not applied (effective %zu != %zu)\n", eff, toWrite);
+                    return NO;
+                }
+                tx.cap_requested = req;
+                tx.cap_effective = toWrite;
+                // Paired exactly as src/engine/media_tx.h pairs them: the one packet that crossed the
+                // change is not trustworthy even though all of it went out in one syscall, so a re-cap
+                // adds one to both counters and `splits - recaps` stays the only real division signal.
+                tx.recaps++;
+                tx.splits++;
+            }
+
             if (noBurst && minNextWrite > 0) {
                 double waitSec = minNextWrite - now();
                 if (waitSec > 0) usleep((useconds_t)(waitSec * 1e6));
@@ -256,20 +317,16 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
             if (blocks < 1) blocks = 1;
             blocksTotal += blocks;
 
-            // One media packet per L2CAP SDU: wait for bluetoothd to drain the send queue before
-            // the next write. Two RTP packets in the queue at once get re-cut into a single SDU,
-            // and a sink that expects one packet per SDU loses frame sync (plays, then gives up).
-            // SO_NWRITE (Apple) reports the bytes still sitting in this socket's send buffer.
-            double drainStart = now();
-            for (;;) {
-                int queued = -1;
-                socklen_t qlen = sizeof queued;
-                if (getsockopt(fd, SOL_SOCKET, SO_NWRITE, &queued, &qlen) != 0) break;
-                if (queued <= 0) break;
-                if (now() - drainStart > 0.200) { drainedLate++; break; }
-                usleep(500);
-            }
-            drainWait += now() - drainStart;
+            // (The drain loop that used to sit here is gone: it polled this socket's queued-byte count,
+            // which reports 0 on a stream socketpair no matter how much is queued, so it waited for
+            // nothing. The one-packet send cap applied above is what keeps a second packet out of the
+            // queue, and it needs no polling. The ledger, stated as it actually stands: the write
+            // above is a plain write(), not media_tx_write_packet, so the only header counters this
+            // file moves today are the re-cap's tx.recaps/tx.splits pair; dropped late and worst
+            // lateness never move here, because this tool pursues through maxLead instead of
+            // discarding. That pair is recorded but not printed yet -- spec 011 gives the printing to
+            // the task that rewrites the summary -- and the header's full account arrives when the
+            // send goes through media_tx_write_packet.)
             if (noBurst) {
                 minNextWrite = now() + 0.85 * ((double)blocks * codec->frames_per_call / rate);
             }
@@ -281,7 +338,12 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
     printf("sent %ld packets in %.2f s, %.1f pkt/s, %.0f kbps (EAGAIN %ld, worst stall %.0f ms)%s\n",
            packets, elapsed, packets / elapsed, bytes * 8 / 1000.0 / elapsed, eagains, worstStall * 1000,
            link.interrupted ? " (headphones ended the stream)" : "");
-    printf("drained between packets: %.2f s total, %ld times we gave up waiting (200 ms)\n", drainWait, drainedLate);
+    // spec 011 REQ-1: report the length that governed the send cap, which is the bytes written
+    // (toWrite) rather than the codec's raw encode() return. BTBRIDGE_PAD_TO_MTU (lines 224-231)
+    // raises toWrite above the codec length; media_tx_cap_apply was called with that padded value,
+    // so cap_effective names the padded length. Omit the line when no packet was sent: the cap was
+    // never established, and a zero-byte "cap" would be a claim the socket never made.
+    if (tx.cap_effective > 0) printf("packet=%zu\n", tx.cap_effective);
     // The reference real-time rate for the geometry we just ran, derived from the same constants the
     // pacing used instead of a hard-coded figure: packets per second is the sample rate divided by the
     // average frames per packet (frames_per_call * blocks). LDAC varies with bitrate (its octet moves),
