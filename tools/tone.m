@@ -173,12 +173,22 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
     // Measured on this sink: with a 40 ms lead the socket went idle between packets and stalled
     // for 1010 ms; unpaced it never idled and stalled at most 135 ms. So keep a real-time-rate
     // stream but always have packets ready: 300 ms ahead, at most 1 s buffered.
-    // Measurement gate, off by default: HCI traces showed the 300 ms startup burst mashing the
-    // first ~45 media SDUs together in bluetoothd's SOCK_STREAM buffer right after AVDTP START.
-    // BTBRIDGE_NO_BURST=1 starts with a 1-packet lead and paces every write so each SDU leaves alone.
-    const int noBurst = getenv("BTBRIDGE_NO_BURST") != NULL;
-    const double lead = noBurst ? 0.016 : 0.300;      // keep this much audio ahead of real time
-    const double maxLead = noBurst ? 0.064 : 1.000;   // never buffer more than this; beyond it we are only late
+    // Spec 011 T4 (D-E) flips the default. The clean-start path (send cap + absolute-deadline
+    // pacing) now ALWAYS runs, so a measurement reflects the bounded queue without the operator
+    // having to remember a gate; the old 300 ms burst is an explicit opt-out via BTBRIDGE_BURST=1,
+    // which restores the pre-011 pacing (lead 0.300 / maxLead 1.000, cap off, no deadline, raw
+    // spin-until-fit write -- see the 011-T4LEGACY block below). The former opt-in name
+    // BTBRIDGE_NO_BURST is now the default, so it only earns a note, never a behaviour change.
+    // `noBurst` is kept as the clean-path alias (!legacyBurst): the 011-T3 send block branches on
+    // it for waitUntilUs, and the T3 harness sed-extracts that block verbatim.
+    // 011-T4MODE-BEGIN: the mode decision, sed-extracted VERBATIM by the T4 harness (mode.inc) so the
+    // harness picks clean-vs-legacy from THESE lines under the same env, making a flipped default
+    // detectable. Two booleans only; lead/maxLead below stay out of the harness's slot-driven loop.
+    const int legacyBurst = getenv("BTBRIDGE_BURST") != NULL;
+    const int noBurst = !legacyBurst;            // clean path == the old no-burst path, now the default
+    // 011-T4MODE-END
+    const double lead = legacyBurst ? 0.300 : 0.016;    // keep this much audio ahead of real time
+    const double maxLead = legacyBurst ? 1.000 : 0.064; // never buffer more than this; beyond it we are only late
     const double stallLimit = 2.0;  // seconds without any accepted packet before we call it a dead socket
     if (rate <= 0) { // the deadline period is integer µs arithmetic on rate; refuse the divide by zero here
         fprintf(stderr, "FAIL: invalid rate %d\n", rate);
@@ -205,6 +215,17 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
     long blocksTotal = 0;  // sum of the per-packet encode-call counts, for the geometry-derived summary
     uint32_t ditherState = 0;
     double t0 = now();               // legacy wall clock: the untouched production pacing (lead/maxLead)
+    // Spec 011 T4 (REQ-5): the run prints one fixed summary line whose fields never go missing.
+    // On the clean path every queue/framing field comes out of the header's media_tx_counts (tx);
+    // on the legacy-burst path the run deliberately bypasses media_tx_write_packet (option A), so
+    // the header owns none of those bytes and the raw-write loop keeps its own tally below. Fields
+    // a mode cannot produce print 0 rather than being omitted: legacy has no cap, so no split, no
+    // recap and no header-owned late drop; clean has the header's. The pad knob is read once here
+    // so the summary can name it when a run padded, and packet-constancy is observed empirically
+    // because the codec vtable carries no fixed-length flag (src/codec/a2dp_codec.h:60-147).
+    const char *padEnvRun = getenv("BTBRIDGE_PAD_TO_MTU");
+    unsigned long long legacyPackets = 0, legacyEagain = 0, legacyWorstStallUs = 0;
+    size_t firstLen = 0; int constLen = 1; // toWrite of the first packet, and whether any later one differed
     // Deadline pacing state (spec 011 REQ-4). t0Us is the single epoch every slot is measured from;
     // slot is the packet index k, advanced exactly once per packet whether it was emitted or dropped;
     // callsSinceEmit follows the engine's counter contract (src/engine/engine_pacing.h:21-22):
@@ -287,6 +308,64 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
                     toWrite = want;
                 }
             }
+
+            // REQ-5 geometry constancy, observed for every packet encode produced (whether it is
+            // sent, re-capped or dropped): the length we would put on the wire, padding included.
+            // 011-T4GEO-BEGIN (sed-extracted by the T4 harness): decides packet=...constant=yes|no.
+            if (firstLen == 0) firstLen = toWrite;
+            else if (toWrite != firstLen) constLen = 0;
+            // 011-T4GEO-END
+
+            // 011-T4LEGACY-BEGIN: BTBRIDGE_BURST=1 negative control (spec 011 T4, option A). This is
+            // the pre-011 send path restored from tools/tone.m @ 4b6a404 for the four parameters that
+            // define the old pacing: lead 0.300 / maxLead 1.000, send cap OFF, no absolute deadline,
+            // and a raw write() that spins until the bytes fit (bounded only by the 2 s stallLimit).
+            // It is kept as its own code so the legacy knob exercises the SAME write() shape the old
+            // bursts did, not the capped header path -- a negative control that goes through
+            // media_tx_write_packet would not be the control T6/T7 compare against. Because
+            // media_tx_write_packet never runs here, the header books nothing for this mode: the
+            // counters below are the run's only account and the cap-owned summary fields (splits,
+            // recaps, dropped_late, worst_lateness) print 0. See the note after the packet accounting:
+            // the old between-packets send-queue drain is the ONE thing here not restored from 4b6a404.
+            if (legacyBurst) {
+                size_t loff = 0;
+                double stallStart = now();
+                while (loff < toWrite) {
+                    ssize_t w = write(fd, pkt + loff, toWrite - loff);
+                    if (w > 0) { loff += (size_t)w; continue; }
+                    if (w < 0 && errno == EINTR) continue;
+                    if (w < 0 && errno == EAGAIN) {
+                        legacyEagain++;
+                        struct pollfd p = {fd, POLLOUT, 0};
+                        poll(&p, 1, 100);
+                        double waited = now() - stallStart;
+                        if (waited * 1e6 > (double)legacyWorstStallUs) legacyWorstStallUs = (uint64_t)(waited * 1e6);
+                        if (waited > stallLimit) {
+                            fprintf(stderr, "FAIL: the media socket stopped accepting audio for %.0f ms\n", waited * 1000);
+                            return NO;
+                        }
+                        continue;
+                    }
+                    fprintf(stderr, "FAIL: write on the media socket: %s\n", strerror(errno));
+                    return NO;
+                }
+                legacyPackets++;
+                bytes += (long)toWrite;
+                blocksTotal += blocks; // blocks was computed from callsSinceEmit above (both paths share it)
+                // The ONE deliberate difference from 4b6a404 in the write loop itself: the old
+                // between-packets send-queue drain
+                // (a getsockopt(SOL_SOCKET, ...) read-back of the outbound queue that slept until it hit
+                // zero) is not restored here. It was proven blind on this socket by our own traffic: the
+                // read-back returned zero queued bytes on every packet across a full run, so the loop
+                // broke on its first test and never slept (measured ~14 us per packet over 1440 packets,
+                // 0.02 s total -- pure write-cost, no waiting). Re-measured on an AF_UNIX/SOCK_STREAM
+                // socketpair, the sender's queue read-back stayed 0 while 2019 bytes sat unread at the
+                // peer, i.e. on this socket shape the send side never sees its own backlog. Dropping it
+                // is behaviourally identical -- packet count, queue depth, EAGAIN and inter-packet
+                // spacing are unchanged -- and it keeps a retired socket-queue token out of this path.
+                continue; // the legacy path fully handled this packet; the cap/deadline path below is clean-only
+            }
+            // 011-T4LEGACY-END
 
             if (tx.cap_requested == 0) {
                 // First packet, empty queue: the one place where the read-back means what it says. A
@@ -403,46 +482,70 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
             }
             // 011-T3-END
 
-            // The ledger, as it actually stands after T3 (this replaces the T2 note, whose last
-            // sentences the rewrite of the send path made false): every media byte now goes through
-            // media_tx_write_packet, so the header owns the counters -- recaps and the splits they
-            // pair with (the deleted manual re-cap block and the header's branch book the same
-            // crossing packet the same way), eagain, worst_stall_us, and the drop ledger
-            // dropped_late / worst_lateness_us. Unlike the T2 era, dropped_late and worst_lateness
-            // DO move here: a packet past deadline + MEDIA_TX_LATENESS_BUDGET_PACKETS periods is
-            // discarded, counted, and the clock moves on -- this tool no longer pursues. The
-            // per-counter summary print is T4's (REQ-5); packet= below is the T2 line.
+            // The ledger, as it stands after T3 and the T4 default flip: every media byte on the
+            // CLEAN path goes through media_tx_write_packet, so the header owns its counters -- recaps
+            // and the splits they pair with, eagain, worst_stall_us, and the drop ledger
+            // dropped_late / worst_lateness_us. A packet past deadline + MEDIA_TX_LATENESS_BUDGET_
+            // PACKETS periods is discarded, counted, and the clock moves on -- this tool no longer
+            // pursues. The legacy-burst path above does NOT reach this block (it raw-writes and
+            // continues), so those header counters stay zero there by design; the fixed summary at
+            // the end of the function is T4's REQ-5 report for both modes.
         }
         usleep(noBurst ? 500 : 1000);
     }
     if (pcmf) fclose(pcmf);
     double elapsed = now() - t0;
-    // Counters come from the header struct now (media_tx_write_packet books them): tx.packets is
-    // the accepted count the old local `packets` held, tx.eagain the old `eagains`, and
-    // tx.worst_stall_us the deadline-to-attempt gap the old hand-timed `worstStall` approximated.
-    // dropped_late / worst_lateness_us are booked too; printing them per-counter is T4's summary
-    // rewrite (REQ-5).
-    printf("sent %llu packets in %.2f s, %.1f pkt/s, %.0f kbps (EAGAIN %llu, worst stall %.0f ms)%s\n",
-           (unsigned long long)tx.packets, elapsed, tx.packets / (elapsed > 0 ? elapsed : 1e-9),
-           bytes * 8 / 1000.0 / elapsed, (unsigned long long)tx.eagain,
-           (double)tx.worst_stall_us / 1000.0,
+    // spec 011 T4 (REQ-5): one fixed summary line, every field present in both modes. A field the
+    // selected mode cannot produce prints 0, never blanks. Legacy-burst runs the raw write() loop
+    // (option A), so the header owns none of its bytes and the cap-owned ledger (splits, recaps,
+    // dropped_late, worst_lateness) is 0 by construction there; clean-start reads all of it off
+    // media_tx_counts, which media_tx_write_packet booked. pkt/s is the measured rate; the reference
+    // real-time rate for the geometry prints on the next line, on the same screen, so the deficit
+    // between the two is read off together.
+    // 011-T4SUM-BEGIN: sed-extracted VERBATIM by the T4 summary harness so it prints THESE bytes,
+    // not a copy. Names it needs from the caller: legacyBurst, noBurst, legacyPackets, legacyEagain,
+    // legacyWorstStallUs, tx, firstLen, constLen, elapsed, bytes, blocksTotal, padEnvRun, pcmf,
+    // split, rate, codec, link.
+    uint64_t sPackets = legacyBurst ? legacyPackets : tx.packets;
+    uint64_t sEagain  = legacyBurst ? legacyEagain  : tx.eagain;
+    uint64_t sStallUs = legacyBurst ? legacyWorstStallUs : tx.worst_stall_us;
+    uint64_t sSplits  = legacyBurst ? 0 : tx.splits;
+    uint64_t sRecaps  = legacyBurst ? 0 : tx.recaps;
+    uint64_t sDropped = legacyBurst ? 0 : tx.dropped_late;
+    uint64_t sLateUs  = legacyBurst ? 0 : tx.worst_lateness_us;
+    size_t sCapReq    = legacyBurst ? 0 : tx.cap_requested;
+    size_t sCapEff    = legacyBurst ? 0 : tx.cap_effective;
+    // packet=<n> is the length that governed the run: on the clean path the send cap (cap_effective,
+    // the padded length when BTBRIDGE_PAD_TO_MTU raised toWrite); on the legacy path there is no cap,
+    // so it names the first observed packet length. constant=yes|no is observed, not a vtable flag.
+    size_t sPacket = sCapEff ? sCapEff : firstLen;
+    printf("summary: mode=%s tx_cap_requested=%zu tx_cap_effective=%zu packet=%zu constant=%s "
+           "packets=%llu pkt/s=%.1f splits=%llu recaps=%llu dropped_late=%llu worst_lateness_us=%llu "
+           "eagain=%llu worst_stall_us=%llu%s\n",
+           legacyBurst ? "legacy-burst" : "clean-start", sCapReq, sCapEff, sPacket,
+           constLen ? "yes" : "no", (unsigned long long)sPackets,
+           (double)sPackets / (elapsed > 0 ? elapsed : 1e-9),
+           (unsigned long long)sSplits, (unsigned long long)sRecaps,
+           (unsigned long long)sDropped, (unsigned long long)sLateUs,
+           (unsigned long long)sEagain, (unsigned long long)sStallUs,
            link.interrupted ? " (headphones ended the stream)" : "");
-    // spec 011 REQ-1: report the length that governed the send cap, which is the bytes written
-    // (toWrite) rather than the codec's raw encode() return. BTBRIDGE_PAD_TO_MTU (the pad comment
-    // above) raises toWrite above the codec length; media_tx_cap_apply was called with that padded
-    // value, so cap_effective names the padded length. Omit the line when no packet was sent: the
-    // cap was never established, and a zero-byte "cap" would be a claim the socket never made.
-    if (tx.cap_effective > 0) printf("packet=%zu\n", tx.cap_effective);
+    // Context the older logs carried (elapsed, bitrate), kept so a burst-vs-clean comparison reads the
+    // same units; not part of the fixed REQ-5 field set on the line above.
+    printf("run: %.2f s, %.0f kbps\n", elapsed, bytes * 8 / 1000.0 / (elapsed > 0 ? elapsed : 1e-9));
+    // The knobs that shaped this run, named when active (they drove the earlier burst runs).
+    if (padEnvRun) printf("BTBRIDGE_PAD_TO_MTU=%s: every packet padded up to that length\n", padEnvRun);
+    if (pcmf) printf("TONE_PCM active\n");
+    if (split) printf("TONE_SPLIT active\n");
     // The reference real-time rate for the geometry we just ran, derived from the same constants the
     // pacing used instead of a hard-coded figure: packets per second is the sample rate divided by the
     // average frames per packet (frames_per_call * blocks), with blocks the encode-call count of each
     // packet. LDAC varies with bitrate (its per-packet block count does), aptX classic is fixed --
     // for it this lands on 187.5 pkt/s at N=1 and 62.5 at N=3 (spec 003 D-B).
-    double avgFramesPerPkt = tx.packets > 0 ? (double)blocksTotal * codec->frames_per_call / (double)tx.packets
-                                            : (double)codec->frames_per_call;
+    double avgFramesPerPkt = sPackets > 0 ? (double)blocksTotal * codec->frames_per_call / (double)sPackets
+                                          : (double)codec->frames_per_call;
     printf("real time at this geometry is ~%.1f pkt/s (avg %.0f frames/packet, %s)\n",
            rate / avgFramesPerPkt, avgFramesPerPkt, codec->name);
-    if (split) printf("TONE_SPLIT: 440 Hz in the left channel, 880 Hz in the right\n");
+    // 011-T4SUM-END
     return !link.interrupted;
 }
 
@@ -452,6 +555,21 @@ int main(int argc, const char *argv[]) {
             fprintf(stderr, "usage: %s <aa:bb:cc:dd:ee:ff> [seconds] [rate] [quality 0-2] [codec ldac|aptx]\n", argv[0]);
             return 2;
         }
+        // spec 011 T4 (REQ-5, D-E): name the pacing mode on the program's FIRST line, before any other
+        // output (including the aptx build line) and before any Bluetooth side effect, so every run
+        // records which pacing produced its numbers. clean-start is now the default; BTBRIDGE_BURST=1
+        // opts back into the pre-011 burst; BTBRIDGE_NO_BURST only earns a note -- it is the default,
+        // so a forgotten gate can never silently change behaviour.
+        if (getenv("BTBRIDGE_BURST") != NULL) {
+            printf("pacing: legacy-burst (BTBRIDGE_BURST=1)\n");
+        } else {
+            printf("pacing: clean-start (default)\n");
+            if (getenv("BTBRIDGE_NO_BURST") != NULL)
+                printf("note: BTBRIDGE_NO_BURST is now the default; use BTBRIDGE_BURST=1 for the old pacing\n");
+        }
+        // Flush so the mode line is physically first even when stdout is a block-buffered pipe and a
+        // later stderr write (the lookupAddress FAIL) would otherwise interleave ahead of it.
+        fflush(stdout);
         double seconds = argc > 2 ? atof(argv[2]) : 5;
         int rate = argc > 3 ? atoi(argv[3]) : 48000;
         int quality = argc > 4 ? atoi(argv[4]) : 0;
