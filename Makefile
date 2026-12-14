@@ -664,6 +664,18 @@ hci-stage2: $(HCI_STAGE2)
 $(HCI_STAGE2): tools/hci_stage2.m | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< -framework Foundation -framework IOKit
 
+# Spec 009 T0' (gate F0): the Skywalk HCI/ACL channel probe. Same isolation as the two spikes above
+# and for the same reason stated there — plus a sharper one here: with --freeze this binary stops
+# bluetoothd and opens a kernel channel, so it must never be built or run by `make`, `make tools`
+# or `make test:`; only `make skywalk-probe` produces it, and only the operator runs it.
+# One source, no $(INCLUDES), Foundation + IOKit, exactly the hci-probe/hci-stage2 shape. The one
+# difference is deliberate: OBJCFLAGS rather than CFLAGS, because this file is a .m and the tree's
+# ARC flag lives there; the sibling spikes predate that need and were compiled without it.
+SKYWALK_PROBE = build/release/skywalk-probe
+skywalk-probe: $(SKYWALK_PROBE)
+$(SKYWALK_PROBE): tools/skywalk_probe.m | $(BUILD)
+	$(CC) $(OBJCFLAGS) -o $@ $< -framework Foundation -framework IOKit
+
 # Unpaced throughput probe with a stall deadline (see tools/burst.m). Diagnostic only: not part
 # of `all`, `tools` or `test:`, because it deliberately writes faster than real time.
 burst: $(BUILD)/burst
