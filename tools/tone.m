@@ -226,13 +226,15 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
     const char *padEnvRun = getenv("BTBRIDGE_PAD_TO_MTU");
     unsigned long long legacyPackets = 0, legacyEagain = 0, legacyWorstStallUs = 0;
     size_t firstLen = 0; int constLen = 1; // toWrite of the first packet, and whether any later one differed
-    // Deadline pacing state (spec 011 REQ-4). t0Us is the single epoch every slot is measured from;
-    // slot is the packet index k, advanced exactly once per packet whether it was emitted or dropped;
-    // callsSinceEmit follows the engine's counter contract (src/engine/engine_pacing.h:21-22):
-    // incremented on EVERY encode() call and reset on every emission, so at an emission it is >= 1;
-    // lastAcceptUs anchors the dead-socket detector (progress = the queue took a whole packet).
+    // Deadline pacing state (spec 011 REQ-4). t0Us is the single epoch every deadline is measured
+    // from; scheduledFrames accumulates blocks * frames_per_call across every packet (emitted or
+    // dropped) so deadlines advance monotonically with cumulative scheduled audio even when priming
+    // gives the first packet a larger block count; callsSinceEmit follows the engine's counter
+    // contract (src/engine/engine_pacing.h:21-22): incremented on EVERY encode() call and reset on
+    // every emission, so at an emission it is >= 1; lastAcceptUs anchors the dead-socket detector
+    // (progress = the queue took a whole packet).
     const uint64_t t0Us = nowUs();
-    uint64_t slot = 0, lastAcceptUs = t0Us;
+    uint64_t scheduledFrames = 0, lastAcceptUs = t0Us;
     int callsSinceEmit = 0;
     while (now() - t0 < seconds && !link.interrupted) {
         double due = (now() - t0 + lead) * rate;
@@ -278,7 +280,11 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
                               // the one that emits. Counting only the n == 0 calls would leave the
                               // counter at 0 for a codec that emits on most calls and zero the period.
             int n = codec->encode(e, pcm, pkt, sizeof pkt);
-            if (n < 0) { fprintf(stderr, "FAIL: %s encoder error\n", codec->name); return NO; }
+            if (n < 0) {
+                fprintf(stderr, "FAIL: %s encoder error\n", codec->name);
+                if (pcmf) fclose(pcmf);
+                return NO;
+            }
             if (n == 0) continue;  // still buffering (aptX primes for its first frames): not an error
 
             // Frames this packet spans, in units of one encode() call: the call count since the last
@@ -342,11 +348,13 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
                         if (waited * 1e6 > (double)legacyWorstStallUs) legacyWorstStallUs = (uint64_t)(waited * 1e6);
                         if (waited > stallLimit) {
                             fprintf(stderr, "FAIL: the media socket stopped accepting audio for %.0f ms\n", waited * 1000);
+                            if (pcmf) fclose(pcmf);
                             return NO;
                         }
                         continue;
                     }
                     fprintf(stderr, "FAIL: write on the media socket: %s\n", strerror(errno));
+                    if (pcmf) fclose(pcmf);
                     return NO;
                 }
                 legacyPackets++;
@@ -374,6 +382,7 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
                 if (media_tx_cap_apply(fd, toWrite, &tx.cap_requested, &tx.cap_effective) != 0) {
                     fprintf(stderr, "FAIL: could not cap the media socket at %zu bytes: %s\n",
                             toWrite, strerror(errno));
+                    if (pcmf) fclose(pcmf);
                     return NO;
                 }
                 printf("tx cap: requested %zu, effective %zu, packet %zu\n",
@@ -381,6 +390,7 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
                 if (tx.cap_effective != toWrite) {
                     fprintf(stderr, "FAIL: tx cap not applied (effective %zu != %zu)\n",
                             tx.cap_effective, toWrite);
+                    if (pcmf) fclose(pcmf);
                     return NO;
                 }
             }
@@ -392,30 +402,44 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
             // byte when the empty-queue read-back disagrees with the packet.
             // 011-T3-BEGIN: cap-decision + deadline pacing + bounded send, sed-extracted verbatim
             // by the T3 drop-case harness into its build. Variables it needs from the
-            // caller: fd, tx, pkt, toWrite, blocks, rate, noBurst, stallLimit, t0Us, and the running
-            // state slot / lastAcceptUs / bytes / blocksTotal.
+            // caller: fd, tx, pkt, toWrite, blocks, codec, rate, noBurst, stallLimit, pcmf, t0Us,
+            // and the running state scheduledFrames / lastAcceptUs / bytes / blocksTotal.
             {
-                // Pacing (spec 011 REQ-4, D-D): packet slot k is due at the ABSOLUTE deadline
-                // t0 + k * period, period = blocks * frames_per_call / rate in integer microseconds.
-                // No now() in the formula and no factor: the removed minNextWrite re-based itself on
-                // the current instant every packet and ran 18 % ahead of wall-clock time, which is
-                // the mechanism that rebuilt the queue the cap removes. The arithmetic belongs to
-                // media_tx_deadline_us (T1), saturation guard included; this file only hands it the
-                // slot index and the integer period.
-                const uint64_t periodUs = (uint64_t)blocks * (uint64_t)codec->frames_per_call
-                                          * 1000000ULL / (uint64_t)rate;
-                // slot advances once per packet, emitted OR dropped, and never repeats: two packets
-                // can never share a slot because the index only moves forward and the header refuses
-                // any offer at or before the last deadline it closed (media_tx.h, slot_closed).
-                // Closed-form precondition (kept, not accumulated): every geometry measured emits a
-                // fixed blocks count at a fixed quality (LDAC q0/q1/q2 = 2/3/6, aptX after priming 1),
-                // and the slot++ above keeps the index at one step per packet, so deadline(k) is
-                // strictly increasing. A codec that changed blocks mid-run would need accumulation
-                // (due += period) instead: a shrink eventually makes deadline(k) <= deadline(k-1)
-                // (k*epsilon >= 1 periods), and the header would drop the packet as slot_closed,
-                // reading geometry as congestion.
-                slot++;
-                const uint64_t deadlineUs = media_tx_deadline_us(t0Us, slot, periodUs);
+                // Pacing (spec 011 REQ-4, D-D): every packet's deadline is derived from the
+                // cumulative scheduled audio frames since t0Us (scheduledFrames += blocks *
+                // codec->frames_per_call), converted to integer microseconds once from the total
+                // rather than multiplying a per-packet truncated period by a slot counter. No now()
+                // in the formula and no factor: the removed minNextWrite re-based itself on the
+                // current instant every packet and ran 18 % ahead of wall-clock time, rebuilding
+                // the queue the cap removes.
+                //
+                // Cumulative frame pacing preserves exact 8000 / 16000 us steps on LDAC q1/q2 at
+                // 48 kHz (384 / 768 frames/pkt), eliminates fractional truncation drift on LDAC q0
+                // (256 frames/pkt -> 5333.33... us, hitting 16000 us exact at packet 3 instead of
+                // 15999 us), and handles codecs with priming (e.g. aptX: first packet spans
+                // blocks=4 -> 21333 us, followed by steady-state blocks=1 -> 5333 us) without
+                // shrinking deadlines back below last_deadline_us and triggering slot_closed drops
+                // on packets 2..4.
+                const uint64_t pktFrames = (uint64_t)blocks * (uint64_t)codec->frames_per_call;
+                const uint64_t periodUs = (pktFrames <= UINT64_MAX / 1000000ULL)
+                                              ? (pktFrames * 1000000ULL / (uint64_t)rate)
+                                              : ((pktFrames / (uint64_t)rate) * 1000000ULL +
+                                                 (pktFrames % (uint64_t)rate) * 1000000ULL / (uint64_t)rate);
+                scheduledFrames = (pktFrames <= UINT64_MAX - scheduledFrames)
+                                      ? (scheduledFrames + pktFrames)
+                                      : UINT64_MAX;
+                uint64_t audioUs;
+                if (scheduledFrames <= UINT64_MAX / 1000000ULL) {
+                    audioUs = scheduledFrames * 1000000ULL / (uint64_t)rate;
+                } else {
+                    const uint64_t q = scheduledFrames / (uint64_t)rate;
+                    const uint64_t r = scheduledFrames % (uint64_t)rate;
+                    const uint64_t remUs = r * 1000000ULL / (uint64_t)rate;
+                    audioUs = (q > (UINT64_MAX - remUs) / 1000000ULL)
+                                  ? UINT64_MAX
+                                  : (q * 1000000ULL + remUs);
+                }
+                const uint64_t deadlineUs = media_tx_deadline_us(t0Us, 1, audioUs);
                 // Absolute wait, noBurst only: the legacy path keeps its lead/maxLead production
                 // pacing and relies on the cap plus the bounded send loop below (the default flip
                 // is T4's). waiting on a deadline in the past returns immediately, so a producer
@@ -448,6 +472,7 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
                         if ((double)(nu - lastAcceptUs) / 1e6 > stallLimit) {
                             fprintf(stderr, "FAIL: the media socket stopped accepting audio for %.0f ms\n",
                                     (double)(nu - lastAcceptUs) / 1000.0);
+                            if (pcmf) fclose(pcmf);
                             return NO;
                         }
                         struct pollfd p = {fd, POLLOUT, 0};
@@ -468,9 +493,11 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
                         // same named failure (no syscall failed -- errno is the header's ERANGE).
                         fprintf(stderr, "FAIL: tx cap not applied (re-cap read back short: %s)\n",
                                 strerror(errno));
+                        if (pcmf) fclose(pcmf);
                         return NO;
                     }
                     fprintf(stderr, "FAIL: write on the media socket: %s\n", strerror(errno));
+                    if (pcmf) fclose(pcmf);
                     return NO;
                 }
                 if (!dropped) {

@@ -144,11 +144,12 @@ static inline uint64_t media_tx_deadline_us(uint64_t t0_us, uint64_t k, uint64_t
 //   period_us    one packet period; the lateness budget is MEDIA_TX_LATENESS_BUDGET_PACKETS of these
 //   now_us       the caller's monotonic clock, in microseconds
 //
-// Order of the decisions matters and is the point: a length change re-caps BEFORE anything is
-// written, and a re-cap that does not read back as asked stops the call there instead of writing into
-// a queue the header no longer bounds; a slot that was already served is refused so two packets can
-// never share a period; a slot past its budget is dropped without touching the socket, so a drop
-// costs audio and never framing. Only then does write() run.
+// Order of the decisions matters and is the point: first, a slot that was already served is refused
+// so two packets can never share a period, and a slot past its budget is dropped without touching
+// the socket (not even setsockopt/getsockopt or booking a re-cap/split), so a drop costs audio
+// and never framing; next, a length change re-caps BEFORE anything is written, and a re-cap that
+// does not read back as asked stops the call there instead of writing into a queue the header no
+// longer bounds. Only then does write() run.
 static inline media_tx_result media_tx_write_packet(int fd, const void *buf, size_t len,
                                                    uint64_t deadline_us, uint64_t period_us,
                                                    uint64_t now_us, media_tx_counts *c) {
@@ -185,6 +186,12 @@ static inline media_tx_result media_tx_write_packet(int fd, const void *buf, siz
             }
             return MEDIA_TX_ERROR;
         }
+        if (w == 0) {
+            // Symmetric with the normal branch below: 0 bytes written is backpressure, not progress
+            // (without this guard `(size_t)w < len` would return MEDIA_TX_SHORT with pending unchanged).
+            c->eagain++;
+            return MEDIA_TX_EAGAIN;
+        }
         if ((size_t)w < len) {
             c->pending = len - (size_t)w;
             return MEDIA_TX_SHORT;
@@ -194,6 +201,38 @@ static inline media_tx_result media_tx_write_packet(int fd, const void *buf, siz
         c->last_deadline_us = deadline_us;
         c->slot_closed = 1;
         return MEDIA_TX_ACCEPTED;
+    }
+
+    // A slot already served stays served. Retrying the same packet after MEDIA_TX_EAGAIN is fine
+    // because that left the slot open; presenting a deadline at or before the last closed one means
+    // the producer is catching up, and catching up is exactly how two packets end up in one read.
+    // Checked before any re-cap so an already-closed offer never touches setsockopt/getsockopt.
+    if (c->slot_closed && deadline_us <= c->last_deadline_us) {
+        uint64_t late = now_us > deadline_us ? now_us - deadline_us : 0;
+        if (late > c->worst_lateness_us) c->worst_lateness_us = late;
+        c->dropped_late++;
+        return MEDIA_TX_DROPPED_LATE;
+    }
+
+    // The budget is added with the same saturation the deadline itself uses, for the same reason.
+    // deadline_us can legitimately arrive as UINT64_MAX (media_tx_deadline_us clamps there instead of
+    // wrapping, and the test pins that), and an unsaturated `deadline_us + budget` would then wrap to
+    // a small number: `now_us > limit` would be true for any real clock, the packet would be
+    // discarded as late, and `now_us - deadline_us` would underflow into worst_lateness_us -- a run
+    // dropping audio it could have written while reporting a lateness of days. A saturated limit
+    // cannot be exceeded by any representable now_us, which is the honest reading of "this slot is
+    // not due yet". The multiply is exact while the budget is one period; raising
+    // MEDIA_TX_LATENESS_BUDGET_PACKETS would need the same clamp on the multiply, and the UBSan
+    // counterpart in test-asan traps it if that is done without one.
+    uint64_t budget = (uint64_t)MEDIA_TX_LATENESS_BUDGET_PACKETS * period_us;
+    uint64_t limit = deadline_us > UINT64_MAX - budget ? UINT64_MAX : deadline_us + budget;
+    if (now_us > limit) {
+        uint64_t late = now_us - deadline_us;
+        if (late > c->worst_lateness_us) c->worst_lateness_us = late;
+        c->dropped_late++;
+        c->last_deadline_us = deadline_us;
+        c->slot_closed = 1;
+        return MEDIA_TX_DROPPED_LATE;
     }
 
     // The cap describes one length. A different length means it says nothing about this packet, so
@@ -262,37 +301,6 @@ static inline media_tx_result media_tx_write_packet(int fd, const void *buf, siz
                 c->splits++;
             }
         }
-    }
-
-    // A slot already served stays served. Retrying the same packet after MEDIA_TX_EAGAIN is fine
-    // because that left the slot open; presenting a deadline at or before the last closed one means
-    // the producer is catching up, and catching up is exactly how two packets end up in one read.
-    if (c->slot_closed && deadline_us <= c->last_deadline_us) {
-        uint64_t late = now_us > deadline_us ? now_us - deadline_us : 0;
-        if (late > c->worst_lateness_us) c->worst_lateness_us = late;
-        c->dropped_late++;
-        return MEDIA_TX_DROPPED_LATE;
-    }
-
-    // The budget is added with the same saturation the deadline itself uses, for the same reason.
-    // deadline_us can legitimately arrive as UINT64_MAX (media_tx_deadline_us clamps there instead of
-    // wrapping, and the test pins that), and an unsaturated `deadline_us + budget` would then wrap to
-    // a small number: `now_us > limit` would be true for any real clock, the packet would be
-    // discarded as late, and `now_us - deadline_us` would underflow into worst_lateness_us -- a run
-    // dropping audio it could have written while reporting a lateness of days. A saturated limit
-    // cannot be exceeded by any representable now_us, which is the honest reading of "this slot is
-    // not due yet". The multiply is exact while the budget is one period; raising
-    // MEDIA_TX_LATENESS_BUDGET_PACKETS would need the same clamp on the multiply, and the UBSan
-    // counterpart in test-asan traps it if that is done without one.
-    uint64_t budget = (uint64_t)MEDIA_TX_LATENESS_BUDGET_PACKETS * period_us;
-    uint64_t limit = deadline_us > UINT64_MAX - budget ? UINT64_MAX : deadline_us + budget;
-    if (now_us > limit) {
-        uint64_t late = now_us - deadline_us;
-        if (late > c->worst_lateness_us) c->worst_lateness_us = late;
-        c->dropped_late++;
-        c->last_deadline_us = deadline_us;
-        c->slot_closed = 1;
-        return MEDIA_TX_DROPPED_LATE;
     }
 
     ssize_t w = write(fd, buf, len);

@@ -74,11 +74,14 @@
 //   case 9 re-cap round trip   22 (11 per length, 2 lengths: a re-cap that reads back short is refused
 //                                  before write and books nothing, and a legitimate busy-queue re-cap
 //                                  is booked once instead of once per packet)
+//   case 10 drop before re-cap   5 (closed-slot and over-budget drops fire before re-cap/setsockopt)
+//   case 11 cumulative priming   6 (priming blocks=4,1,1,1 produces monotonic deadlines and 0 drops;
+//                                  LDAC q0/q1/q2 frame accumulation stays exact)
 //   [meta] self-count           1
 // The number is pinned so a case that returns early, or a row silently skipped, trips the [meta]
 // guard even when every check that did run passed. Each early return adds the assertions its case
 // would have executed, so a bail reports the shortfall instead of hiding it.
-#define kExpectedAssertions 176
+#define kExpectedAssertions 187
 
 static int checks;
 static int failures;
@@ -985,6 +988,118 @@ static void case_recap_mismatch(size_t packet) {
     close(sv[1]);
 }
 
+// ---------------------------------------------------------------------------
+// Case 10: drop checks run before re-cap. A packet arriving on an already-closed slot or past its
+// lateness budget with a changed length must be discarded without touching setsockopt/getsockopt,
+// changing cap_effective/cap_requested, or booking recaps/splits.
+// ---------------------------------------------------------------------------
+static void case_drop_before_recap(size_t packet) {
+    static unsigned char pkt[4096];
+    fill_packet(pkt, sizeof pkt);
+    int sv[2];
+    if (open_pair(sv) != 0) {
+        checks += 5; failures += 5;
+        return;
+    }
+    media_tx_counts c;
+    memset(&c, 0, sizeof c);
+    const uint64_t t0 = 1000000;
+    const size_t alt = packet + 27;
+
+    media_tx_result r0 = media_tx_write_packet(sv[0], pkt, packet, t0, kPeriodUs, t0, &c);
+    expect_true("case10 initial packet accepted and caps at packet",
+                r0 == MEDIA_TX_ACCEPTED && c.cap_effective == packet && c.slot_closed == 1);
+
+    // Closed slot with changed length: must drop before touching cap.
+    media_tx_result r1 = media_tx_write_packet(sv[0], pkt, alt, t0, kPeriodUs, t0, &c);
+    expect_true("case10 closed slot with changed length returns DROPPED_LATE",
+                r1 == MEDIA_TX_DROPPED_LATE);
+    expect_true("case10 closed-slot drop did not re-cap, split, or queue",
+                c.cap_effective == packet && c.cap_requested == packet && c.recaps == 0 &&
+                c.splits == 0 && c.dropped_late == 1 && c.packets == 1 &&
+                peer_queued(sv[1]) == (int)packet);
+
+    // Over-budget slot with changed length: must also drop before touching cap.
+    uint64_t d1 = media_tx_deadline_us(t0, 1, kPeriodUs);
+    uint64_t late1 = d1 + 2 * kPeriodUs;
+    media_tx_result r2 = media_tx_write_packet(sv[0], pkt, alt, d1, kPeriodUs, late1, &c);
+    expect_true("case10 over-budget slot with changed length returns DROPPED_LATE",
+                r2 == MEDIA_TX_DROPPED_LATE);
+    expect_true("case10 over-budget drop did not re-cap, split, or queue",
+                c.cap_effective == packet && c.cap_requested == packet && c.recaps == 0 &&
+                c.splits == 0 && c.dropped_late == 2 && c.packets == 1 &&
+                c.last_deadline_us == d1 && c.worst_lateness_us == 2 * kPeriodUs &&
+                peer_queued(sv[1]) == (int)packet);
+
+    close(sv[0]);
+    close(sv[1]);
+}
+
+// ---------------------------------------------------------------------------
+// Case 11: cumulative scheduled-frame deadlines handle priming (blocks = 4, 1, 1, 1) with zero
+// slot_closed drops, and keep LDAC q0/q1/q2 exact.
+// ---------------------------------------------------------------------------
+static uint64_t frames_to_us_safe(uint64_t frames, uint64_t rate) {
+    if (frames <= UINT64_MAX / 1000000ULL) return frames * 1000000ULL / rate;
+    uint64_t q = frames / rate;
+    uint64_t r = frames % rate;
+    uint64_t rem = r * 1000000ULL / rate;
+    return (q > (UINT64_MAX - rem) / 1000000ULL) ? UINT64_MAX : (q * 1000000ULL + rem);
+}
+
+static void case_cumulative_priming(void) {
+    const uint64_t t0 = 1000000;
+    const uint64_t rate = 48000;
+
+    // Pure arithmetic checks: LDAC q0 (256 frames/pkt) avoids 1 us drift by pkt 3; q1/q2 stay exact.
+    expect_u64("case11 LDAC q0 3rd packet cumulative deadline avoids drift",
+               media_tx_deadline_us(t0, 1, frames_to_us_safe(3ULL * 256ULL, rate)), t0 + 16000);
+    expect_u64("case11 LDAC q1 2nd packet cumulative deadline stays exact",
+               media_tx_deadline_us(t0, 1, frames_to_us_safe(2ULL * 384ULL, rate)), t0 + 16000);
+    expect_u64("case11 LDAC q2 2nd packet cumulative deadline stays exact",
+               media_tx_deadline_us(t0, 1, frames_to_us_safe(2ULL * 768ULL, rate)), t0 + 32000);
+
+    static unsigned char pkt[256];
+    static unsigned char rd[kReaderChunk];
+    fill_packet(pkt, sizeof pkt);
+    int sv[2];
+    if (open_pair(sv) != 0) {
+        checks += 3; failures += 3;
+        return;
+    }
+    media_tx_counts c;
+    memset(&c, 0, sizeof c);
+
+    const int blocks_seq[4] = {4, 1, 1, 1};
+    const uint64_t frames_per_call = 256;
+    uint64_t scheduled = 0;
+    uint64_t deadlines[4];
+    int all_accepted = 1;
+
+    for (int i = 0; i < 4; i++) {
+        uint64_t pkt_frames = (uint64_t)blocks_seq[i] * frames_per_call;
+        uint64_t period_us = frames_to_us_safe(pkt_frames, rate);
+        scheduled += pkt_frames;
+        deadlines[i] = media_tx_deadline_us(t0, 1, frames_to_us_safe(scheduled, rate));
+        if (media_tx_write_packet(sv[0], pkt, sizeof pkt, deadlines[i], period_us, deadlines[i],
+                                  &c) != MEDIA_TX_ACCEPTED) {
+            all_accepted = 0;
+        }
+        (void)read(sv[1], rd, sizeof rd);
+    }
+
+    expect_true("case11 priming 4,1,1,1 produces strictly increasing deadlines",
+                deadlines[0] == t0 + 21333 && deadlines[1] == t0 + 26666 &&
+                deadlines[2] == t0 + 32000 && deadlines[3] == t0 + 37333);
+    expect_true("case11 priming 4,1,1,1 accepts all 4 packets with 0 drops",
+                all_accepted && c.packets == 4 && c.dropped_late == 0);
+    expect_true("case11 priming 4,1,1,1 closes last deadline cleanly",
+                c.slot_closed == 1 && c.last_deadline_us == t0 + 37333);
+
+    close(sv[0]);
+    close(sv[1]);
+}
+
 int main(void) {
     // 1. whole-or-nothing, at the wire length and at a length nothing here is hard-coded for.
     case_whole_or_nothing(kPacketBytes);
@@ -1008,6 +1123,8 @@ int main(void) {
     case_caller_guards(kPacketBytes);
     case_recap_mismatch(kPacketBytes);
     case_recap_mismatch(kSmallPacket);
+    case_drop_before_recap(kPacketBytes);
+    case_cumulative_priming();
 
     // [meta] self-count, the guard tests/test_engine_pacing.c uses: a case that bailed out early
     // (socketpair failure, thread that would not start) trips here even when everything that did run
