@@ -1,69 +1,51 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Pacing equivalence of the codec-agnostic engine (spec 010 T1, REQ-3 / plan D-D).
+// Cumulative frame pacing and catch-up reconciliation tests (spec 012 T1).
 //
-// The engine used to derive the minimum inter-write spacing by sniffing the LDAC media
-// header byte the encoder itself wrote: `nf = n > 12 ? (pkt[12] & 0x0f) : 1` with
-// `frameSamples = rate > 48000 ? 256 : 128`, then
-// `pktUs = 0.85 * (nf * frameSamples / rate) * 1e6` (BridgeEngine.m:429-431 at 1a0833c).
-// That byte is codec payload: with aptX at H_rtp = 0 octet 12 is compressed data, so the
-// spacing would come from garbage. The new formula never looks at the packet; it counts
-// encode() calls since the last emission and multiplies by the codec's frames_per_call:
-// `pktUs = 0.85 * (calls * frames_per_call / rate) * 1e6` (engine_pacing.h).
-//
-// The equivalence is structural, not asserted at random: ldac_rtp_encode consumes exactly
-// LDAC_RTP_FRAMES (128) per call and advances its RTP timestamp by the accumulated frames
-// (src/codec/ldac_rtp.c:76,92), while out[12] carries the frame count of the emitted packet
-// (ldac_rtp.c:90). So the samples a packet represents are `calls * 128` in the new formula
-// and `nf * frameSamples` in the old one, and they are equal by that invariant. One LDAC
-// frame is 128 samples at <=48 kHz and 256 at >48 kHz, which is precisely why the old code
-// needed the `_rate > 48000` correction that disappears here.
-//
-// Every check compares the SHARED function (the one the loop runs, via engine_pacing.h) with
-// a transcription of the deleted legacy expression. Nothing is compared to itself: the legacy
-// reference hard-codes the sniffed nf and the rate correction, so a formula that dropped them
-// would diverge. The [meta] guard proves the count, as in tests/test_channel_retry.c.
+// Exercises src/engine/engine_pacing.h at 1.0x real-time sample rate using exact integer
+// frame-to-microsecond arithmetic, plus priming and catch-up jump integration against
+// media_tx_write_packet() over a non-blocking socketpair(AF_UNIX, SOCK_STREAM).
 
-#include <stdio.h>
+#include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
-#include "engine_pacing.h" // the new formula, shared with src/engine/BridgeEngine.m
-#include "ldac_rtp.h"      // LDAC_RTP_FRAMES = 128 (src/codec/ldac_rtp.h:21), for the geometry only
+#include "engine_pacing.h"
+#include "ldac_rtp.h"
+#include "media_tx.h"
 
-// LDAC's frames_per_call, i.e. what codec->frames_per_call returns for the LDAC adapter
-// (src/codec/a2dp_codec_ldac.c:108 -> LDAC_RTP_FRAMES).
 #define kLdacFramesPerCall LDAC_RTP_FRAMES
-
-// aptX classic geometry (spec 010 E8 / plan D-D): 256 samples per call, one packet per call
-// after a priming of three calls that return 0 (src/codec/a2dp_codec_aptx.c frames_per_call).
 #define kAptxFramesPerCall 256
 #define kAptxRate 48000
 
-// Total assertions main() must execute, counting the [meta] self-check. Breakdown:
-//   LDAC equivalence table 12 (4 rates x nf in {1,2,3})
-//   nf == 0 block           8 (per rate: one equivalence + one calls >= 1 invariant)
-//   aptX single packet      1
-//   aptX priming            3 (one-emission invariant + first/steady values)
-//   mutation sensitivity    2
-//   [meta] self-count       1
-// The number is pinned so a row silently skipped trips the [meta] guard.
-#define kExpectedAssertions 27
-
-// Declared tolerance for the equivalence. The two expressions are evaluated over identical
-// double numerators (nf * frameSamples == calls * 128 exactly for every graded case), so the
-// comparison is bit-for-bit and the tolerance is 0. It is stated as a named constant, not
-// folded into the code, so a future rewrite that changes the arithmetic notices it moved.
-#define kToleranceUs 0
+// Total assertions main() must execute, including the [meta] self-check:
+//   A. LDAC 1.0x table (12) + nf==0 (8) + cumulative deadlines (12) = 32
+//   B. aptX priming (4,1,1,1) with media_tx_write_packet             = 17
+//   C. Catch-up jump (simple 15 + calls=2 15 + edge 3 + no-jump 6) = 39
+//   D. poll_timeout_ms & saturating arithmetic edges                = 13
+//   E. Negative controls / permanent mutation guards                =  5
+//   [meta] self-count                                               =  1
+#define kExpectedAssertions 107
 
 static int checks;
 static int failures;
 
-static void expect_eq_us(const char *what, uint64_t got, uint64_t want, uint64_t tol) {
+static void expect_eq_u64(const char *what, uint64_t got, uint64_t want) {
     checks++;
-    uint64_t diff = got > want ? got - want : want - got;
-    if (diff > tol) {
-        printf("FAIL: %s: pktUs = %llu, want %llu (+/- %llu)\n", what, (unsigned long long)got,
-               (unsigned long long)want, (unsigned long long)tol);
+    if (got != want) {
+        printf("FAIL: %s: got %llu, want %llu\n", what, (unsigned long long)got,
+               (unsigned long long)want);
+        failures++;
+    }
+}
+
+static void expect_eq_i(const char *what, int got, int want) {
+    checks++;
+    if (got != want) {
+        printf("FAIL: %s: got %d, want %d\n", what, got, want);
         failures++;
     }
 }
@@ -76,95 +58,351 @@ static void expect_true(const char *what, int cond) {
     }
 }
 
-// Transcription of the pacing formula being removed (BridgeEngine.m:429-431 at 1a0833c).
-// nf_raw is the byte the engine read out of pkt[12] (libldac wrote `frames & 0x0f`), and
-// n is the byte length encode() returned. n > 12 is what separates "packet emitted" from
-// "just the RTP header" in the old sniff.
-static uint64_t legacy_pkt_us(int n, int nf_raw, int rate) {
-    int nf = n > 12 ? (nf_raw & 0x0f) : 1;
-    if (nf < 1) nf = 1;
-    int frame_samples = rate > 48000 ? kLdacFramesPerCall * 2 : kLdacFramesPerCall;
-    return (uint64_t)(0.85 * ((double)nf * frame_samples / rate) * 1000000.0);
-}
-
-// Number of encode() calls libldac needs to accumulate an nf-frame packet at this rate: one
-// LDAC frame is frame_samples wide, one call consumes kLdacFramesPerCall, so a call feeds
-// half a frame above 48 kHz and a whole one at or below it. This is the structural link the
-// [meta]-guarded table relies on; it is not a copy of the formula under test.
 static int structural_calls(int nf, int rate) {
     int frame_samples = rate > 48000 ? kLdacFramesPerCall * 2 : kLdacFramesPerCall;
-    return nf * frame_samples / kLdacFramesPerCall; // nf at <=48k, 2*nf at >48k
+    return nf * frame_samples / kLdacFramesPerCall;
 }
 
-int main(void) {
+static uint64_t expected_ldac_us_1x(int calls, int rate) {
+    return (uint64_t)calls * (uint64_t)kLdacFramesPerCall * 1000000ULL / (uint64_t)rate;
+}
+
+static int setup_capped_pair(int sv[2], size_t pkt_len, media_tx_counts *c) {
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+    int fl0 = fcntl(sv[0], F_GETFL, 0);
+    int fl1 = fcntl(sv[1], F_GETFL, 0);
+    if (fl0 < 0 || fl1 < 0) goto fail;
+    if (fcntl(sv[0], F_SETFL, fl0 | O_NONBLOCK) != 0) goto fail;
+    if (fcntl(sv[1], F_SETFL, fl1 | O_NONBLOCK) != 0) goto fail;
+    memset(c, 0, sizeof *c);
+    if (media_tx_cap_apply(sv[0], pkt_len, &c->cap_requested, &c->cap_effective) != 0) goto fail;
+    if (c->cap_effective != pkt_len) goto fail;
+    return 0;
+fail:
+    close(sv[0]);
+    close(sv[1]);
+    sv[0] = -1;
+    sv[1] = -1;
+    return -1;
+}
+
+static void drain_peer(int peer_fd) {
+    uint8_t sink[1024];
+    while (read(peer_fd, sink, sizeof sink) > 0) {
+    }
+}
+
+static void test_section_a_ldac(void) {
     static const int rates[] = {44100, 48000, 88200, 96000};
 
-    // 1. Equivalence table, LDAC: new formula (from the call count) == legacy (from the sniff).
-    //    4 rates x nf in {1,2,3} = 12 rows. n is any value > 12 (a packet was emitted).
     for (size_t r = 0; r < sizeof rates / sizeof rates[0]; r++) {
         int rate = rates[r];
         for (int nf = 1; nf <= 3; nf++) {
             int calls = structural_calls(nf, rate);
             char label[96];
-            snprintf(label, sizeof label, "LDAC equivalence rate=%d nf=%d (calls=%d)", rate, nf, calls);
-            expect_eq_us(label, engine_packet_us(calls, kLdacFramesPerCall, rate),
-                         legacy_pkt_us(13, nf, rate), kToleranceUs);
+            snprintf(label, sizeof label, "LDAC 1.0x rate=%d nf=%d calls=%d", rate, nf, calls);
+            expect_eq_u64(label, engine_packet_us(calls, kLdacFramesPerCall, rate),
+                          expected_ldac_us_1x(calls, rate));
         }
     }
 
-    // 2. Degenerate nf == 0 (LDAC wrote pkt[12] = 0, which the old code forced to 1). The new
-    //    formula has no sniff; a packet always represents >= 1 call, so feeding calls(1) must
-    //    match what the legacy produced. 4 rows, one per rate; the calls >= 1 invariant is the
-    //    reason the new path cannot produce a zero spacing.
     for (size_t r = 0; r < sizeof rates / sizeof rates[0]; r++) {
         int rate = rates[r];
-        int calls = structural_calls(1, rate); // nf forced to 1, exactly like the legacy
+        int calls = structural_calls(1, rate);
         char label[96];
-        snprintf(label, sizeof label, "LDAC nf=0 equivalence rate=%d", rate);
-        // Legacy reads nf_raw = 0 -> forced to 1 -> same spacing as one frame. The calls >= 1
-        // invariant is what lets the new formula drop the "if (nf < 1) nf = 1" repair entirely.
-        expect_eq_us(label, engine_packet_us(calls, kLdacFramesPerCall, rate),
-                     legacy_pkt_us(13, 0, rate), kToleranceUs);
-        snprintf(label, sizeof label, "LDAC nf=0: calls >= 1 at rate=%d (no zero spacing)", rate);
+        snprintf(label, sizeof label, "LDAC nf=0 calls >= 1 rate=%d", rate);
         expect_true(label, calls >= 1);
+        snprintf(label, sizeof label, "LDAC calls=0 clamp rate=%d", rate);
+        expect_eq_u64(label, engine_packet_us(0, kLdacFramesPerCall, rate),
+                      expected_ldac_us_1x(1, rate));
     }
 
-    // 3. aptX: one call after priming emits one packet of frames_per_call samples.
-    //    0.85 * 256 / 48000 * 1e6 = 4533.33 -> 4533 us.
-    expect_eq_us("aptX single call -> 4533 us", engine_packet_us(1, kAptxFramesPerCall, kAptxRate),
-                 4533, 1);
+    const uint64_t t0 = 1000000ULL;
 
-    // 4. aptX priming: three calls return 0, the fourth emits. callsSinceEmit = 4 -> ~18 ms,
-    //    and it is a single emission (one write delayed, not the rhythm changed). 4th and 5th
-    //    calls confirm the counter resets to 1 afterward.
-    int callsSinceEmit = 0;
-    int emissions = 0;
-    uint64_t firstEmitUs = 0, secondEmitUs = 0;
-    const int retBytes[5] = {0, 0, 0, kAptxFramesPerCall, kAptxFramesPerCall};
-    for (int i = 0; i < 5; i++) {
-        callsSinceEmit++;
-        if (retBytes[i] > 0) {
-            uint64_t us = engine_packet_us(callsSinceEmit, kAptxFramesPerCall, kAptxRate);
-            if (emissions == 0) firstEmitUs = us;
-            if (emissions == 1) secondEmitUs = us;
-            emissions++;
-            callsSinceEmit = 0; // reset on emission
+    // 48000 Hz q0 (2 calls/pkt): 3rd packet = t0 + 16000 us (no drift)
+    uint64_t sched = 0, period = 0, last = 0;
+    uint64_t d1 = engine_pacing_deadline_us(t0, &sched, 2, kLdacFramesPerCall, 48000, 0, last, &period);
+    expect_eq_u64("LDAC 48k q0 pkt 1", d1, t0 + 5333ULL);
+    uint64_t d2 = engine_pacing_deadline_us(t0, &sched, 2, kLdacFramesPerCall, 48000, 1, d1, &period);
+    expect_eq_u64("LDAC 48k q0 pkt 2", d2, t0 + 10666ULL);
+    uint64_t d3 = engine_pacing_deadline_us(t0, &sched, 2, kLdacFramesPerCall, 48000, 1, d2, &period);
+    expect_eq_u64("LDAC 48k q0 pkt 3 (no drift)", d3, t0 + 16000ULL);
+
+    // 48000 Hz q1 (3 calls/pkt): 1st = t0 + 8000, 2nd = t0 + 16000
+    sched = 0;
+    d1 = engine_pacing_deadline_us(t0, &sched, 3, kLdacFramesPerCall, 48000, 0, 0, &period);
+    expect_eq_u64("LDAC 48k q1 pkt 1", d1, t0 + 8000ULL);
+    d2 = engine_pacing_deadline_us(t0, &sched, 3, kLdacFramesPerCall, 48000, 1, d1, &period);
+    expect_eq_u64("LDAC 48k q1 pkt 2", d2, t0 + 16000ULL);
+
+    // 48000 Hz q2 (6 calls/pkt): 1st = t0 + 16000, 2nd = t0 + 32000
+    sched = 0;
+    d1 = engine_pacing_deadline_us(t0, &sched, 6, kLdacFramesPerCall, 48000, 0, 0, &period);
+    expect_eq_u64("LDAC 48k q2 pkt 1", d1, t0 + 16000ULL);
+    d2 = engine_pacing_deadline_us(t0, &sched, 6, kLdacFramesPerCall, 48000, 1, d1, &period);
+    expect_eq_u64("LDAC 48k q2 pkt 2", d2, t0 + 32000ULL);
+
+    // 96000 Hz (2 calls/frame, nf=1): period = 2666, 3rd pkt = t0 + 8000
+    sched = 0;
+    d1 = engine_pacing_deadline_us(t0, &sched, 2, kLdacFramesPerCall, 96000, 0, 0, &period);
+    expect_eq_u64("LDAC 96k nf=1 period", period, 2666ULL);
+    expect_eq_u64("LDAC 96k nf=1 pkt 1", d1, t0 + 2666ULL);
+    d2 = engine_pacing_deadline_us(t0, &sched, 2, kLdacFramesPerCall, 96000, 1, d1, &period);
+    expect_eq_u64("LDAC 96k nf=1 pkt 2", d2, t0 + 5333ULL);
+    d3 = engine_pacing_deadline_us(t0, &sched, 2, kLdacFramesPerCall, 96000, 1, d2, &period);
+    expect_eq_u64("LDAC 96k nf=1 pkt 3", d3, t0 + 8000ULL);
+
+    // 44100 Hz, 441 packets (nf=1): exact t0 + 1280000 us
+    sched = 0;
+    last = 0;
+    int closed = 0;
+    uint64_t d_last = 0;
+    for (int i = 0; i < 441; i++) {
+        d_last = engine_pacing_deadline_us(t0, &sched, 1, kLdacFramesPerCall, 44100, closed, last, &period);
+        last = d_last;
+        closed = 1;
+    }
+    expect_eq_u64("LDAC 44.1k 441 pkts exact", d_last, t0 + 1280000ULL);
+}
+
+static void test_section_b_aptx_priming(void) {
+    int sv[2] = {-1, -1};
+    media_tx_counts c;
+    uint8_t pkt[kAptxFramesPerCall];
+    memset(pkt, 0x5a, sizeof pkt);
+
+    int ok = setup_capped_pair(sv, sizeof pkt, &c);
+    expect_true("aptX priming socketpair + cap", ok == 0);
+    if (ok != 0) {
+        checks += 16;
+        failures += 16;
+        return;
+    }
+
+    static const int blocks[4] = {4, 1, 1, 1};
+    static const uint64_t want_rel[4] = {21333ULL, 26666ULL, 32000ULL, 37333ULL};
+    const uint64_t t0 = 5000000ULL;
+    uint64_t sched = 0;
+    uint64_t prev_deadline = 0;
+
+    for (int i = 0; i < 4; i++) {
+        uint64_t period = 0;
+        uint64_t dl = engine_pacing_deadline_us(t0, &sched, blocks[i], kAptxFramesPerCall,
+                                                kAptxRate, c.slot_closed, c.last_deadline_us, &period);
+        char label[96];
+        snprintf(label, sizeof label, "aptX priming pkt %d deadline rel", i + 1);
+        expect_eq_u64(label, dl - t0, want_rel[i]);
+        snprintf(label, sizeof label, "aptX priming pkt %d monotonic", i + 1);
+        expect_true(label, dl > prev_deadline);
+        prev_deadline = dl;
+
+        media_tx_result r = media_tx_write_packet(sv[0], pkt, sizeof pkt, dl, period, dl, &c);
+        snprintf(label, sizeof label, "aptX priming pkt %d accepted", i + 1);
+        expect_eq_i(label, (int)r, (int)MEDIA_TX_ACCEPTED);
+        drain_peer(sv[1]);
+    }
+
+    expect_eq_u64("aptX priming c.packets", c.packets, 4ULL);
+    expect_eq_u64("aptX priming c.dropped_late", c.dropped_late, 0ULL);
+    expect_eq_i("aptX priming c.slot_closed", c.slot_closed, 1);
+    expect_eq_u64("aptX priming c.last_deadline_us", c.last_deadline_us, t0 + 37333ULL);
+
+    close(sv[0]);
+    close(sv[1]);
+}
+
+static void test_section_c_catchup(void) {
+    const uint64_t t0 = 2000000ULL;
+    const int rate = 48000;
+    const int fpc = 128;
+    const uint64_t max_behind = 2400ULL;
+    uint8_t pkt[256];
+    memset(pkt, 0x3c, sizeof pkt);
+
+    // Case 1: simple catch-up jump (0 calls pending before stall)
+    {
+        int sv[2] = {-1, -1};
+        media_tx_counts c;
+        int ok = setup_capped_pair(sv, sizeof pkt, &c);
+        expect_true("catchup simple socketpair + cap", ok == 0);
+        if (ok != 0) {
+            checks += 14;
+            failures += 14;
+        } else {
+            uint64_t consumed = fpc;
+            uint64_t sched = 0;
+            uint64_t period = 0;
+            uint64_t dl = engine_pacing_deadline_us(t0, &sched, 1, fpc, rate, c.slot_closed,
+                                                    c.last_deadline_us, &period);
+            (void)media_tx_write_packet(sv[0], pkt, sizeof pkt, dl, period, dl, &c);
+            drain_peer(sv[1]);
+
+            uint64_t now = t0 + 200000ULL;
+            uint64_t due = engine_us_to_frames(now - t0, rate); // 9600
+            int jumped = engine_pacing_catchup(due, &consumed, &sched, max_behind, fpc, rate,
+                                               c.slot_closed, c.last_deadline_us, t0);
+            expect_eq_i("catchup simple jumped", jumped, 1);
+            expect_eq_u64("catchup simple consumed == due - 128", consumed, due - (uint64_t)fpc);
+            expect_eq_u64("catchup simple sched == consumed", sched, consumed);
+
+            for (int i = 0; i < 5; i++) {
+                consumed += (uint64_t)fpc;
+                uint64_t prev = c.last_deadline_us;
+                dl = engine_pacing_deadline_us(t0, &sched, 1, fpc, rate, c.slot_closed,
+                                               c.last_deadline_us, &period);
+                now = dl;
+                char label[96];
+                snprintf(label, sizeof label, "catchup simple post pkt %d > last_deadline", i + 1);
+                expect_true(label, dl > prev);
+                media_tx_result r = media_tx_write_packet(sv[0], pkt, sizeof pkt, dl, period, now, &c);
+                snprintf(label, sizeof label, "catchup simple post pkt %d accepted", i + 1);
+                expect_eq_i(label, (int)r, (int)MEDIA_TX_ACCEPTED);
+                drain_peer(sv[1]);
+            }
+            expect_true("catchup simple 0 drops and 6 packets", c.dropped_late == 0 && c.packets == 6);
+            close(sv[0]);
+            close(sv[1]);
         }
     }
-    expect_true("aptX priming: exactly one emission through the 3 silent calls", emissions == 2 && firstEmitUs != 0);
-    expect_eq_us("aptX priming: first emission (4 calls) ~18133 us", firstEmitUs, 18133, 1);
-    expect_eq_us("aptX steady state: next emission (1 call) 4533 us", secondEmitUs, 4533, 1);
 
-    // 5. Mutation sensitivity (documented, permanent). Forcing calls = 1 on every emission -
-    //    the bug the mutation step introduces - must break the LDAC table wherever a packet is
-    //    wider than one call. Two known cases prove the table is not blind to it.
-    expect_true("mutation: calls=1 differs from legacy at 48k nf=2",
-                engine_packet_us(1, kLdacFramesPerCall, 48000) != legacy_pkt_us(13, 2, 48000));
-    expect_true("mutation: calls=1 differs from legacy at 96k nf=1",
-                engine_packet_us(1, kLdacFramesPerCall, 96000) != legacy_pkt_us(13, 1, 96000));
+    // Case 2: callsSinceEmit = 2 pending before stall (consumed - sched == 256)
+    {
+        int sv[2] = {-1, -1};
+        media_tx_counts c;
+        int ok = setup_capped_pair(sv, sizeof pkt, &c);
+        expect_true("catchup calls=2 socketpair + cap", ok == 0);
+        if (ok != 0) {
+            checks += 14;
+            failures += 14;
+        } else {
+            uint64_t consumed = 2ULL * (uint64_t)fpc;
+            uint64_t sched = 0;
+            uint64_t period = 0;
+            uint64_t dl = engine_pacing_deadline_us(t0, &sched, 2, fpc, rate, c.slot_closed,
+                                                    c.last_deadline_us, &period);
+            (void)media_tx_write_packet(sv[0], pkt, sizeof pkt, dl, period, dl, &c);
+            drain_peer(sv[1]);
 
-    // [meta] self-count, same guard as tests/test_channel_retry.c: a skipped row trips this even
-    // when every executed check passed. Counts itself.
+            // Two silent encode calls before the stall
+            int calls_since_emit = 2;
+            consumed += 2ULL * (uint64_t)fpc;
+
+            uint64_t now = t0 + 200000ULL;
+            uint64_t due = engine_us_to_frames(now - t0, rate); // 9600
+            int jumped = engine_pacing_catchup(due, &consumed, &sched, max_behind, fpc, rate,
+                                               c.slot_closed, c.last_deadline_us, t0);
+            expect_eq_i("catchup calls=2 jumped", jumped, 1);
+            expect_eq_u64("catchup calls=2 consumed == due - 128", consumed, due - (uint64_t)fpc);
+            expect_eq_u64("catchup calls=2 pending preserved (256)", consumed - sched, 256ULL);
+
+            // Next call emits with calls_since_emit = 3, then 4 more packets with calls = 2
+            for (int i = 0; i < 5; i++) {
+                int calls = (i == 0) ? (calls_since_emit + 1) : 2;
+                consumed += (uint64_t)(i == 0 ? 1 : 2) * (uint64_t)fpc;
+                uint64_t prev = c.last_deadline_us;
+                dl = engine_pacing_deadline_us(t0, &sched, calls, fpc, rate, c.slot_closed,
+                                               c.last_deadline_us, &period);
+                now = dl;
+                char label[96];
+                snprintf(label, sizeof label, "catchup calls=2 post pkt %d > last_deadline", i + 1);
+                expect_true(label, dl > prev);
+                media_tx_result r = media_tx_write_packet(sv[0], pkt, sizeof pkt, dl, period, now, &c);
+                snprintf(label, sizeof label, "catchup calls=2 post pkt %d accepted", i + 1);
+                expect_eq_i(label, (int)r, (int)MEDIA_TX_ACCEPTED);
+                drain_peer(sv[1]);
+            }
+            expect_true("catchup calls=2 0 drops and 6 packets", c.dropped_late == 0 && c.packets == 6);
+            close(sv[0]);
+            close(sv[1]);
+        }
+    }
+
+    // Case 3: edge case where last_deadline_us is ahead of scheduled_frames
+    {
+        uint64_t consumed = 1000ULL;
+        uint64_t sched = 500ULL;
+        uint64_t last_dl = t0 + 300000ULL; // 14400 frames @ 48kHz
+        uint64_t due = 10000ULL;
+        int jumped = engine_pacing_catchup(due, &consumed, &sched, max_behind, fpc, rate, 1, last_dl, t0);
+        expect_eq_i("catchup edge jumped", jumped, 1);
+        expect_eq_u64("catchup edge sched floored to min_frames", sched, 14400ULL);
+        uint64_t period = 0;
+        uint64_t dl = engine_pacing_deadline_us(t0, &sched, 1, fpc, rate, 1, last_dl, &period);
+        expect_true("catchup edge next deadline > last_deadline_us", dl > last_dl);
+    }
+
+    // Case 4: no jump (due <= consumed + max_behind)
+    {
+        uint64_t consumed = 1000ULL;
+        uint64_t sched = 872ULL;
+        int j1 = engine_pacing_catchup(consumed + max_behind - 1ULL, &consumed, &sched, max_behind,
+                                       fpc, rate, 1, t0 + 18000ULL, t0);
+        expect_eq_i("catchup below limit returns 0", j1, 0);
+        expect_eq_u64("catchup below limit consumed unchanged", consumed, 1000ULL);
+        expect_eq_u64("catchup below limit sched unchanged", sched, 872ULL);
+
+        int j2 = engine_pacing_catchup(consumed + max_behind, &consumed, &sched, max_behind,
+                                       fpc, rate, 1, t0 + 18000ULL, t0);
+        expect_eq_i("catchup at limit returns 0", j2, 0);
+        expect_eq_u64("catchup at limit consumed unchanged", consumed, 1000ULL);
+        expect_eq_u64("catchup at limit sched unchanged", sched, 872ULL);
+    }
+}
+
+static void test_section_d_poll_and_saturation(void) {
+    expect_eq_i("poll now == limit -> 0",
+                engine_pacing_poll_timeout_ms(116000ULL, 100000ULL, 16000ULL, 1, 5), 0);
+    expect_eq_i("poll now > limit -> 0",
+                engine_pacing_poll_timeout_ms(120000ULL, 100000ULL, 16000ULL, 1, 5), 0);
+    expect_eq_i("poll rem=1us -> 1ms",
+                engine_pacing_poll_timeout_ms(115999ULL, 100000ULL, 16000ULL, 1, 5), 1);
+    expect_eq_i("poll rem=999us -> 1ms",
+                engine_pacing_poll_timeout_ms(115001ULL, 100000ULL, 16000ULL, 1, 5), 1);
+    expect_eq_i("poll rem=200ms -> max_slice_ms=5",
+                engine_pacing_poll_timeout_ms(100000ULL, 284000ULL, 16000ULL, 1, 5), 5);
+    expect_eq_i("poll rem=3500us -> 3ms",
+                engine_pacing_poll_timeout_ms(100000ULL, 103500ULL, 0ULL, 0, 10), 3);
+    expect_eq_i("poll max_slice_ms <= 0 -> 0",
+                engine_pacing_poll_timeout_ms(0ULL, 100000ULL, 16000ULL, 1, 0), 0);
+    expect_eq_i("poll deadline UINT64_MAX saturates -> max_slice_ms",
+                engine_pacing_poll_timeout_ms(100000ULL, UINT64_MAX, 16000ULL, 1, 5), 5);
+    expect_eq_u64("frames_to_us(UINT64_MAX, 48000) saturates",
+                  engine_frames_to_us(UINT64_MAX, 48000), UINT64_MAX);
+    expect_eq_u64("us_to_frames(UINT64_MAX, 48000) exact q/r path",
+                  engine_us_to_frames(UINT64_MAX, 48000), 885443715538058477ULL);
+    expect_eq_u64("us_to_frames(UINT64_MAX, 2000000) saturates",
+                  engine_us_to_frames(UINT64_MAX, 2000000), UINT64_MAX);
+    expect_eq_u64("frames_to_us(rate=0) -> 0", engine_frames_to_us(1000ULL, 0), 0ULL);
+    expect_eq_u64("us_to_frames(rate=0) -> 0", engine_us_to_frames(1000ULL, 0), 0ULL);
+}
+
+static void test_section_e_negative_controls(void) {
+    uint64_t aptx_1 = engine_packet_us(1, kAptxFramesPerCall, kAptxRate);
+    uint64_t scaled_85 = (256ULL * 1000000ULL * 85ULL) / (48000ULL * 100ULL);
+    expect_eq_u64("neg: aptX 1 call == 5333 us", aptx_1, 5333ULL);
+    expect_true("neg: aptX 1 call != 4533 us (no 85/100)", aptx_1 != 4533ULL && aptx_1 != scaled_85);
+    expect_true("neg: 48k 1 call != 2 calls",
+                engine_packet_us(1, kLdacFramesPerCall, 48000) !=
+                    engine_packet_us(2, kLdacFramesPerCall, 48000));
+    expect_true("neg: 96k 1 call != 2 calls",
+                engine_packet_us(1, kLdacFramesPerCall, 96000) !=
+                    engine_packet_us(2, kLdacFramesPerCall, 96000));
+
+    uint64_t sched = 0;
+    uint64_t d1 = engine_pacing_deadline_us(0ULL, &sched, 2, kLdacFramesPerCall, 48000, 0, 0ULL, NULL);
+    uint64_t d2 = engine_pacing_deadline_us(0ULL, &sched, 2, kLdacFramesPerCall, 48000, 1, d1, NULL);
+    uint64_t d3 = engine_pacing_deadline_us(0ULL, &sched, 2, kLdacFramesPerCall, 48000, 1, d2, NULL);
+    expect_true("neg: q0 3rd cumulative deadline != 3 * period",
+                d3 != 3ULL * engine_packet_us(2, kLdacFramesPerCall, 48000));
+}
+
+int main(void) {
+    test_section_a_ldac();
+    test_section_b_aptx_priming();
+    test_section_c_catchup();
+    test_section_d_poll_and_saturation();
+    test_section_e_negative_controls();
+
     int executed = checks + 1;
     checks++;
     if (executed != kExpectedAssertions) {
@@ -172,6 +410,7 @@ int main(void) {
                kExpectedAssertions);
         failures++;
     }
-    printf("%s: engine pacing: %d assertions, %d failures\n", failures ? "FAIL" : "OK", checks, failures);
+    printf("%s: engine pacing: %d assertions, %d failures\n", failures ? "FAIL" : "OK", checks,
+           failures);
     return failures != 0;
 }

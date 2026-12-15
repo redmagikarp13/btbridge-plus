@@ -423,7 +423,7 @@ $(BUILD)/test_channel_retry: tests/test_channel_retry.c src/bluetooth/avdtp.c sr
 # so it belongs in `test:` and runs on a machine without FFmpeg. ldac_rtp.h is a prerequisite only
 # for LDAC_RTP_FRAMES (the LDAC frames_per_call), never for a call into the encoder.
 $(BUILD)/test_engine_pacing: tests/test_engine_pacing.c src/engine/engine_pacing.h \
-		src/codec/ldac_rtp.h | $(BUILD)
+		src/engine/media_tx.h src/codec/ldac_rtp.h | $(BUILD)
 	$(CC) $(CFLAGS) $(INCLUDES) tests/test_engine_pacing.c -o $@ $(LDFLAGS)
 
 # Send-queue discipline of the media path (spec 011 T1, REQ-2): one RTP packet in the send queue at a
