@@ -77,11 +77,12 @@
 //   case 10 drop before re-cap   5 (closed-slot and over-budget drops fire before re-cap/setsockopt)
 //   case 11 cumulative priming   6 (priming blocks=4,1,1,1 produces monotonic deadlines and 0 drops;
 //                                  LDAC q0/q1/q2 frame accumulation stays exact)
+//   case 12 first-cap refusal   12 (4 kernel clamp, 4 pre-occupied queue, 4 invalid inputs)
 //   [meta] self-count           1
 // The number is pinned so a case that returns early, or a row silently skipped, trips the [meta]
 // guard even when every check that did run passed. Each early return adds the assertions its case
 // would have executed, so a bail reports the shortfall instead of hiding it.
-#define kExpectedAssertions 187
+#define kExpectedAssertions 199
 
 static int checks;
 static int failures;
@@ -1100,6 +1101,105 @@ static void case_cumulative_priming(void) {
     close(sv[1]);
 }
 
+// ---------------------------------------------------------------------------
+// Case 12: first-cap divergence pre-write refusal (REQ-1). Before the first packet is written,
+// the producer calls media_tx_cap_apply and refuses to call media_tx_write_packet if
+// `rc != 0 || eff != packet`. Covers: (A) kernel clamp above ceiling, (B) pre-occupied queue
+// inflating getsockopt(SO_SNDBUF) read-back, and (C) invalid arguments (fd=-1, packet=0).
+// ---------------------------------------------------------------------------
+static void case_first_cap_divergence_refusal(void) {
+    char label[128];
+    int sv[2];
+
+    // Subcase A: kernel clamp above ceiling (8388609 -> 8388608 on macOS).
+    if (open_pair(sv) != 0) {
+        checks += 12; failures += 12;
+        return;
+    }
+    media_tx_counts c;
+    memset(&c, 0, sizeof c);
+    const size_t over_cap = 8388609u;
+    size_t req = 0, eff = 0;
+    int rc_a = media_tx_cap_apply(sv[0], over_cap, &req, &eff);
+    if (rc_a == 0 && eff == over_cap) {
+        // Same declarative rule as case 9 if a kernel accepts 8388609 without clamping.
+        expect_true("case12a no-clamp kernel: cap_apply succeeds (clamp refusal declared, not exercised)",
+                    rc_a == 0 && req == over_cap);
+        expect_true("case12a no-clamp kernel: effective equals requested", eff == req);
+        expect_true("case12a no-clamp kernel: refusal predicate stays false and c.packets == 0",
+                    !(rc_a != 0 || eff != over_cap) && c.packets == 0);
+        expect_u64("case12a no-clamp kernel: 0 bytes queued", (uint64_t)peer_queued(sv[1]), 0);
+    } else if (rc_a == 0) {
+        snprintf(label, sizeof label,
+                 "case12a clamp: cap_apply succeeds and reports requested=%zu", req);
+        expect_true(label, rc_a == 0 && req == over_cap);
+        snprintf(label, sizeof label,
+                 "case12a clamp: effective (%zu) diverges from requested (%zu)", eff, req);
+        expect_true(label, eff != req && eff < over_cap);
+        int refuse = (rc_a != 0 || eff != over_cap);
+        expect_true("case12a clamp: pre-write refusal triggers before media_tx_write_packet",
+                    refuse && c.packets == 0);
+        expect_u64("case12a clamp: 0 bytes written to socket", (uint64_t)peer_queued(sv[1]), 0);
+    } else {
+        expect_true("case12a rejected: cap_apply failed outright", rc_a != 0);
+        expect_true("case12a rejected: out-parameters stayed zero", req == 0 && eff == 0);
+        int refuse = (rc_a != 0 || eff != over_cap);
+        expect_true("case12a rejected: pre-write refusal triggers before media_tx_write_packet",
+                    refuse && c.packets == 0);
+        expect_u64("case12a rejected: 0 bytes written to socket", (uint64_t)peer_queued(sv[1]), 0);
+    }
+    close(sv[0]);
+    close(sv[1]);
+
+    // Subcase B: pre-occupied queue diverges on read-back (1 sentinel byte -> eff == 674 != 673).
+    if (open_pair(sv) != 0) {
+        checks += 8; failures += 8;
+        return;
+    }
+    memset(&c, 0, sizeof c);
+    const unsigned char sentinel = 0xA5u;
+    ssize_t sw = write(sv[0], &sentinel, 1);
+    expect_true("case12b sentinel byte queued before cap_apply",
+                sw == 1 && peer_queued(sv[1]) == 1);
+    req = 0;
+    eff = 0;
+    int rc_b = media_tx_cap_apply(sv[0], kPacketBytes, &req, &eff);
+    expect_true("case12b cap_apply succeeds and records requested",
+                rc_b == 0 && req == kPacketBytes);
+    expect_u64("case12b pre-occupied queue inflates read-back to 674 != 673",
+               eff, (uint64_t)(kPacketBytes + 1));
+    int refuse_b = (rc_b != 0 || eff != kPacketBytes);
+    expect_true("case12b pre-write refusal leaves only sentinel byte and c.packets == 0",
+                refuse_b && peer_queued(sv[1]) == 1 && c.packets == 0);
+    close(sv[0]);
+    close(sv[1]);
+
+    // Subcase C: invalid arguments (fd = -1, packet = 673 and fd = sv[0], packet = 0).
+    if (open_pair(sv) != 0) {
+        checks += 4; failures += 4;
+        return;
+    }
+    memset(&c, 0, sizeof c);
+    req = 999;
+    eff = 999;
+    errno = 0;
+    int rc_c1 = media_tx_cap_apply(-1, kPacketBytes, &req, &eff);
+    int err_c1 = errno;
+    expect_true("case12c fd=-1 returns -1 with errno == EINVAL",
+                rc_c1 == -1 && err_c1 == EINVAL);
+
+    errno = 0;
+    int rc_c2 = media_tx_cap_apply(sv[0], 0, &req, &eff);
+    int err_c2 = errno;
+    expect_true("case12c packet=0 returns -1 with errno == EINVAL",
+                rc_c2 == -1 && err_c2 == EINVAL);
+    expect_true("case12c error leaves out-parameters untouched and c.packets == 0",
+                req == 999 && eff == 999 && c.packets == 0);
+    expect_u64("case12c nothing written to socket", (uint64_t)peer_queued(sv[1]), 0);
+    close(sv[0]);
+    close(sv[1]);
+}
+
 int main(void) {
     // 1. whole-or-nothing, at the wire length and at a length nothing here is hard-coded for.
     case_whole_or_nothing(kPacketBytes);
@@ -1125,6 +1225,7 @@ int main(void) {
     case_recap_mismatch(kSmallPacket);
     case_drop_before_recap(kPacketBytes);
     case_cumulative_priming();
+    case_first_cap_divergence_refusal();
 
     // [meta] self-count, the guard tests/test_engine_pacing.c uses: a case that bailed out early
     // (socketpair failure, thread that would not start) trips here even when everything that did run

@@ -18,6 +18,7 @@
 #import "ClassicSession.h"
 #import "SystemAudioTap.h"
 #include "engine_pacing.h" // codec-agnostic inter-write spacing (spec 010 REQ-3 / plan D-D)
+#include "media_tx.h"
 #include "pcm_ring.h"
 
 static NSString *const kQualityNames[] = {@"HQ 990 kbps", @"SQ 660 kbps", @"MQ 330 kbps"};
@@ -117,6 +118,16 @@ static BOOL isBluetoothAddress(NSString *address) {
     _Atomic uint64_t _lastCallbackTicks;
     uint64_t _lastPackets;
     NSDate *_lastStats;
+    // Queue and pacing telemetry published from media_tx_counts.
+    _Atomic uint64_t _txCapRequested;
+    _Atomic uint64_t _txCapEffective;
+    _Atomic uint64_t _txPacketBytes;
+    _Atomic uint64_t _droppedLate;
+    _Atomic uint64_t _worstLatenessUs;
+    _Atomic uint64_t _eagain;
+    _Atomic uint64_t _worstStallUs;
+    _Atomic uint64_t _splits;
+    _Atomic uint64_t _recaps;
 }
 
 - (instancetype)init {
@@ -315,13 +326,56 @@ static BOOL isBluetoothAddress(NSString *address) {
 
 #pragma mark - Encoder thread
 
-static uint64_t ticksToUs(uint64_t ticks) {
+static const mach_timebase_info_data_t *engineTimebase(void) {
     static mach_timebase_info_data_t tb;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         mach_timebase_info(&tb);
     });
-    return ticks * tb.numer / tb.denom / 1000;
+    return &tb;
+}
+
+static uint64_t ticksToUs(uint64_t ticks) {
+    const mach_timebase_info_data_t *tb = engineTimebase();
+    if (tb->numer == 0 || tb->denom == 0) return 0;
+    uint64_t numer = tb->numer;
+    uint64_t denom = tb->denom;
+    if (ticks <= UINT64_MAX / numer) {
+        return ticks * numer / denom / 1000ULL;
+    }
+    uint64_t q = ticks / denom;
+    uint64_t r = ticks % denom;
+    uint64_t rem_ns = (r * numer) / denom;
+    if (q <= (UINT64_MAX - rem_ns) / numer) {
+        return (q * numer + rem_ns) / 1000ULL;
+    }
+    uint64_t q2 = q / 1000ULL;
+    uint64_t r2 = q % 1000ULL;
+    uint64_t tail = (r2 * numer + rem_ns) / 1000ULL;
+    if (q2 > (UINT64_MAX - tail) / numer) return UINT64_MAX;
+    return q2 * numer + tail;
+}
+
+static uint64_t nowUs(void) {
+    return ticksToUs(mach_absolute_time());
+}
+
+static uint64_t usToTicks(uint64_t us) {
+    const mach_timebase_info_data_t *tb = engineTimebase();
+    if (tb->numer == 0 || tb->denom == 0) return 0;
+    uint64_t numer = tb->numer;
+    uint64_t denom = tb->denom;
+    if (us <= (UINT64_MAX / 1000ULL) / denom) {
+        return us * 1000ULL * denom / numer;
+    }
+    uint64_t q = us / numer;
+    uint64_t r = us % numer;
+    if (q > (UINT64_MAX / 1000ULL) / denom) return UINT64_MAX;
+    uint64_t hi = q * 1000ULL * denom;
+    uint64_t rd = r * denom;
+    uint64_t lo = (rd / numer) * 1000ULL + ((rd % numer) * 1000ULL) / numer;
+    if (hi > UINT64_MAX - lo) return UINT64_MAX;
+    return hi + lo;
 }
 
 static void atomicMax(_Atomic uint64_t *slot, uint64_t v) {
@@ -333,20 +387,32 @@ static void atomicMax(_Atomic uint64_t *slot, uint64_t v) {
 // Give bluetoothd's PipeMgr up to 2 s before treating a wedged socket as stalled;
 // matches tools/tone.m's stallLimit so a dead stream surfaces instead of hanging silently.
 static const uint64_t kMediaWriteStallUs = 2000000;
+// Bound each mach_wait_until slice so stop/link-loss checks stay responsive.
+static const uint64_t kMaxWaitSliceUs = 50000;
 
-// One media packet per L2CAP SDU: wait until bluetoothd drains the socket send buffer
-// before writing again, so back-to-back writes never coalesce in SOCK_STREAM.
-// Returns 1 when drained, 0 if asked to stop, -1 if stalled past timeoutUs.
-static int drainMediaSocket(int fd, atomic_bool *stop, uint64_t timeoutUs) {
-    uint64_t deadline = ticksToUs(mach_absolute_time()) + timeoutUs;
-    for (;;) {
-        int queued = -1;
-        socklen_t qlen = sizeof queued;
-        if (getsockopt(fd, SOL_SOCKET, SO_NWRITE, &queued, &qlen) != 0 || queued <= 0) return 1;
-        if (atomic_load(stop)) return 0;
-        if (ticksToUs(mach_absolute_time()) >= deadline) return -1;
-        usleep(500);
-    }
+typedef struct {
+    _Atomic uint64_t *capRequested;
+    _Atomic uint64_t *capEffective;
+    _Atomic uint64_t *packetBytes;
+    _Atomic uint64_t *droppedLate;
+    _Atomic uint64_t *worstLatenessUs;
+    _Atomic uint64_t *eagain;
+    _Atomic uint64_t *worstStallUs;
+    _Atomic uint64_t *splits;
+    _Atomic uint64_t *recaps;
+} MediaTxStatSlots;
+
+static inline void syncMediaTxStats(const MediaTxStatSlots *slots, const media_tx_counts *tx,
+                                    size_t pktBytes) {
+    atomic_store_explicit(slots->capRequested, (uint64_t)tx->cap_requested, memory_order_relaxed);
+    atomic_store_explicit(slots->capEffective, (uint64_t)tx->cap_effective, memory_order_relaxed);
+    atomic_store_explicit(slots->packetBytes, (uint64_t)pktBytes, memory_order_relaxed);
+    atomic_store_explicit(slots->droppedLate, tx->dropped_late, memory_order_relaxed);
+    atomic_store_explicit(slots->worstLatenessUs, tx->worst_lateness_us, memory_order_relaxed);
+    atomic_store_explicit(slots->eagain, tx->eagain, memory_order_relaxed);
+    atomic_store_explicit(slots->worstStallUs, tx->worst_stall_us, memory_order_relaxed);
+    atomic_store_explicit(slots->splits, tx->splits, memory_order_relaxed);
+    atomic_store_explicit(slots->recaps, tx->recaps, memory_order_relaxed);
 }
 
 static void *encoderMain(void *arg) {
@@ -356,10 +422,21 @@ static void *encoderMain(void *arg) {
 }
 
 - (BOOL)startEncoder {
+    (void)nowUs();
     atomic_store(&_packets, 0);
     atomic_store(&_bytes, 0);
     atomic_store(&_skipped, 0);
     atomic_store(&_underruns, 0);
+    atomic_store(&_maxWriteUs, 0);
+    atomic_store(&_txCapRequested, 0);
+    atomic_store(&_txCapEffective, 0);
+    atomic_store(&_txPacketBytes, 0);
+    atomic_store(&_droppedLate, 0);
+    atomic_store(&_worstLatenessUs, 0);
+    atomic_store(&_eagain, 0);
+    atomic_store(&_worstStallUs, 0);
+    atomic_store(&_splits, 0);
+    atomic_store(&_recaps, 0);
     _started = [NSDate date];
     // Start from live audio, not whatever queued up during negotiation.
     pcm_ring_skip(&_ring, pcm_ring_available(&_ring));
@@ -375,41 +452,18 @@ static void *encoderMain(void *arg) {
     _encoderRunning = NO;
 }
 
-// Returns 1 when sent, 0 if asked to stop while waiting, -1 on error or stall.
-- (int)sendPacket:(const uint8_t *)pkt length:(int)n fd:(int)fd {
-    size_t off = 0;
-    uint64_t stallDeadline = ticksToUs(mach_absolute_time()) + kMediaWriteStallUs;
-    while (off < (size_t)n) {
-        ssize_t w = write(fd, pkt + off, (size_t)n - off);
-        if (w > 0) {
-            off += (size_t)w;
-            stallDeadline = ticksToUs(mach_absolute_time()) + kMediaWriteStallUs;
-            continue;
-        }
-        if (w < 0 && errno == EINTR) continue;
-        if (w >= 0 || errno != EAGAIN) return -1;
-        struct pollfd p = {fd, POLLOUT, 0};
-        while (poll(&p, 1, 100) == 0) {
-            if (atomic_load(&_stopEncoder)) return 0;
-            if (ticksToUs(mach_absolute_time()) >= stallDeadline) return -1;
-        }
-    }
-    return 1;
-}
-
 // The encoder runs on its own real-time clock rather than on capture callbacks:
-//  - packets go out evenly (one every few ms). The media channel is a byte stream that
-//    bluetoothd re-cuts into L2CAP packets as it reads, so two packets written back to
-//    back can get merged and split at the MTU, corrupting both;
+//  - packets go out evenly on an absolute cumulative schedule, with the socket send buffer
+//    capped to one packet via media_tx.h so back-to-back writes never coalesce in SOCK_STREAM;
 //  - the tap only delivers audio while something is playing, and the headphones
 //    need a continuous stream, so gaps are filled with silence.
 // Captured audio is played kJitterSeconds behind capture to absorb callback jitter.
-// The loop is codec-agnostic (spec 010 REQ-2/REQ-3): the buffers and the catch-up window come
-// from the vtable geometry cached at start, no vtable field is read here, and the body does no
-// allocation, logging or locking (Art. VI clause 3).
+// The loop is codec-agnostic: the buffers and catch-up window come from the vtable geometry
+// cached at start, no vtable field is read here, and the body does no allocation, logging or
+// locking.
 - (void)encodeLoop {
     const int frames = _framesPerCall; // cached geometry, read once; not from the vtable
-    float *pcm = _pcm;                 // buffers allocated in -bringUp:error:, freed in teardown
+    float *pcm = _pcm;                 // session buffers from -bringUp:error: (released in tearDown)
     uint8_t *pkt = _pkt;
     int fd = _link.mediaFd;
     if (fd < 0 || fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) < 0) {
@@ -419,17 +473,28 @@ static void *encoderMain(void *arg) {
     const uint32_t jitter = (uint32_t)(kJitterSeconds * _rate);
     const uint32_t maxQueued = (uint32_t)(kMaxQueuedSeconds * _rate);
     const uint64_t maxBehind = (uint64_t)(kMaxCatchUpSeconds * _rate);
-    const uint64_t start = mach_absolute_time();
+    const uint64_t t0Us = nowUs();
+    media_tx_counts tx = {0};
     uint64_t consumed = 0;
-    uint64_t minNextWriteUs = 0;
+    uint64_t scheduledFrames = 0;
+    uint64_t lastAcceptUs = t0Us;
     BOOL priming = YES; // waiting for the jitter buffer to fill before playing capture
     uint32_t ditherState = 0x9e3779b9u;
-    int callsSinceEmit = 0; // encode() calls since the last emitted packet; drives pacing (REQ-3)
+    int callsSinceEmit = 0; // encode() calls since the last emitted packet; drives pacing
+    const MediaTxStatSlots txStats = {
+        &_txCapRequested, &_txCapEffective, &_txPacketBytes,
+        &_droppedLate,    &_worstLatenessUs, &_eagain,
+        &_worstStallUs,   &_splits,          &_recaps,
+    };
 
     while (!atomic_load(&_stopEncoder) && !_link.interrupted) {
-        uint64_t due = ticksToUs(mach_absolute_time() - start) * (uint64_t)_rate / 1000000;
-        if (due > consumed + maxBehind) consumed = due - frames; // stalled: don't burst to catch up
-        while (!atomic_load(&_stopEncoder) && consumed + frames <= due) {
+        uint64_t loopNowUs = nowUs();
+        uint64_t elapsedUs = loopNowUs > t0Us ? loopNowUs - t0Us : 0;
+        uint64_t due = engine_us_to_frames(elapsedUs, _rate);
+        engine_pacing_catchup(due, &consumed, &scheduledFrames, maxBehind, frames, _rate,
+                              tx.slot_closed, tx.last_deadline_us, t0Us);
+        while (!atomic_load(&_stopEncoder) && !_link.interrupted && consumed <= due &&
+               (due - consumed) >= (uint64_t)frames) {
             uint32_t queued = pcm_ring_available(&_ring);
             if (queued > maxQueued) {
                 pcm_ring_skip(&_ring, queued - jitter);
@@ -453,7 +518,7 @@ static void *encoderMain(void *arg) {
                 }
             }
             if (peak < 1e-6f) applySilenceKeepaliveDither(pcm, frames * 2, &ditherState);
-            consumed += frames;
+            consumed += (uint64_t)frames;
 
             callsSinceEmit++;
             int n = _codec->encode(_encoder, pcm, pkt, _maxPacket);
@@ -462,29 +527,77 @@ static void *encoderMain(void *arg) {
                 return;
             }
             if (n == 0) continue; // still buffering; callsSinceEmit keeps accumulating
-            // Enforce minimum inter-write spacing even during catch-up so back-to-back writes never
-            // coalesce in bluetoothd's SOCK_STREAM buffer (measured: coalesced SDUs silence the sink).
-            uint64_t nowUs = ticksToUs(mach_absolute_time() - start);
-            if (nowUs < minNextWriteUs) usleep((useconds_t)(minNextWriteUs - nowUs));
-            uint64_t t0 = mach_absolute_time();
-            int sent = [self sendPacket:pkt length:n fd:fd];
-            if (sent > 0) sent = drainMediaSocket(fd, &_stopEncoder, kMediaWriteStallUs);
-            if (sent == 0) break;
-            if (sent < 0) {
-                [self encoderFailed:@"headphones stopped accepting audio"];
-                return;
+
+            if (tx.cap_requested == 0) {
+                int capRc = media_tx_cap_apply(fd, (size_t)n, &tx.cap_requested, &tx.cap_effective);
+                syncMediaTxStats(&txStats, &tx, (size_t)n);
+                if (capRc != 0 || tx.cap_effective != (size_t)n) {
+                    [self encoderFailed:@"couldn't cap the audio channel to one packet"];
+                    return;
+                }
             }
-            // Pacing by geometry, not by sniffing the payload (spec 010 REQ-3 / plan D-D): the
-            // emitted packet represents callsSinceEmit * frames samples, so the minimum inter-write
-            // spacing comes from the counter, never from a codec byte. Equivalent to the old
-            // nf * frameSamples for LDAC (proved in tests/test_engine_pacing.c) and correct for
-            // aptX, where octet 12 would be compressed data.
-            uint64_t pktUs = engine_packet_us(callsSinceEmit, frames, _rate);
+
+            uint64_t periodUs = 0;
+            uint64_t deadlineUs = engine_pacing_deadline_us(
+                t0Us, &scheduledFrames, callsSinceEmit, frames, _rate, tx.slot_closed,
+                tx.last_deadline_us, &periodUs);
             callsSinceEmit = 0;
-            minNextWriteUs = ticksToUs(mach_absolute_time() - start) + pktUs;
-            atomicMax(&_maxWriteUs, ticksToUs(mach_absolute_time() - t0));
-            atomic_fetch_add(&_packets, 1);
-            atomic_fetch_add(&_bytes, (uint64_t)n);
+
+            while (!atomic_load(&_stopEncoder) && !_link.interrupted) {
+                uint64_t now = nowUs();
+                if (now >= deadlineUs) break;
+                uint64_t rem = deadlineUs - now;
+                uint64_t sliceUs = rem > kMaxWaitSliceUs ? (now + kMaxWaitSliceUs) : deadlineUs;
+                mach_wait_until(usToTicks(sliceUs));
+            }
+            if (atomic_load(&_stopEncoder) || _link.interrupted) break;
+
+            uint64_t writeStartUs = nowUs();
+            size_t off = 0;
+            BOOL dropped = NO;
+            for (;;) {
+                if (atomic_load(&_stopEncoder) || _link.interrupted) break;
+                media_tx_result r = media_tx_write_packet(
+                    fd, pkt + off, tx.pending ? tx.pending : (size_t)n - off, deadlineUs, periodUs,
+                    nowUs(), &tx);
+                syncMediaTxStats(&txStats, &tx, (size_t)n);
+                if (r == MEDIA_TX_ACCEPTED) {
+                    break;
+                } else if (r == MEDIA_TX_SHORT) {
+                    off = (size_t)n - tx.pending;
+                    continue;
+                } else if (r == MEDIA_TX_DROPPED_LATE) {
+                    dropped = YES;
+                    break;
+                } else if (r == MEDIA_TX_EAGAIN) {
+                    uint64_t nu = nowUs();
+                    if (nu >= lastAcceptUs && (nu - lastAcceptUs) >= kMediaWriteStallUs) {
+                        [self encoderFailed:@"headphones stopped accepting audio"];
+                        return;
+                    }
+                    int ms = engine_pacing_poll_timeout_ms(
+                        nu, deadlineUs, periodUs, MEDIA_TX_LATENESS_BUDGET_PACKETS, 100);
+                    if (ms > 0) {
+                        struct pollfd p = {fd, POLLOUT, 0};
+                        poll(&p, 1, ms);
+                    }
+                    continue;
+                } else if (r == MEDIA_TX_CAP_MISMATCH) {
+                    [self encoderFailed:@"headphones audio channel cap mismatch"];
+                    return;
+                } else {
+                    [self encoderFailed:@"headphones stopped accepting audio"];
+                    return;
+                }
+            }
+            if (atomic_load(&_stopEncoder) || _link.interrupted) break;
+            if (!dropped) {
+                uint64_t doneUs = nowUs();
+                lastAcceptUs = doneUs;
+                atomicMax(&_maxWriteUs, doneUs >= writeStartUs ? (doneUs - writeStartUs) : 0);
+                atomic_fetch_add(&_packets, 1);
+                atomic_fetch_add(&_bytes, (uint64_t)n);
+            }
         }
         usleep(500);
     }
@@ -528,9 +641,15 @@ static void *encoderMain(void *arg) {
 - (void)tearDown {
     [self stopEncoder];
     if (_started) {
-        NSLog(@"btbridge: session ended (packets=%llu skipped=%llu underruns=%llu dropped=%llu maxWrite=%llums)",
+        NSLog(@"btbridge: session ended (packets=%llu skipped=%llu underruns=%llu dropped=%llu maxWrite=%llums "
+              @"tx_cap=%llu/%llu tx_pkt=%llu dropped_late=%llu worst_lateness_us=%llu eagain=%llu "
+              @"worst_stall_us=%llu splits=%llu recaps=%llu)",
               atomic_load(&_packets), atomic_load(&_skipped), atomic_load(&_underruns),
-              atomic_load(&_ring.dropped), atomic_load(&_maxWriteUs) / 1000);
+              atomic_load(&_ring.dropped), atomic_load(&_maxWriteUs) / 1000,
+              atomic_load(&_txCapRequested), atomic_load(&_txCapEffective),
+              atomic_load(&_txPacketBytes), atomic_load(&_droppedLate),
+              atomic_load(&_worstLatenessUs), atomic_load(&_eagain),
+              atomic_load(&_worstStallUs), atomic_load(&_splits), atomic_load(&_recaps));
         _started = nil;
     }
     if (_activity) {
@@ -643,11 +762,18 @@ static void *encoderMain(void *arg) {
     _lastPackets = packets;
     double rate = interval > 0 ? 1 / interval : 0;
     return [NSString stringWithFormat:@"pkt/s=%.0f cap=%.0f fr/s cb/s=%.0f maxGap=%llums maxWrite=%llums "
-                                      @"peak=%.1fdBFS total=%llu skipped=%llu underruns=%llu dropped=%llu",
+                                      @"peak=%.1fdBFS total=%llu skipped=%llu underruns=%llu dropped=%llu "
+                                      @"tx_cap=%llu/%llu tx_pkt=%llu dropped_late=%llu worst_lateness_us=%llu "
+                                      @"eagain=%llu worst_stall_us=%llu splits=%llu recaps=%llu",
                                       intervalPackets * rate, atomic_exchange(&_capturedFrames, 0) * rate,
                                       atomic_exchange(&_callbacks, 0) * rate, atomic_exchange(&_maxCallbackGapUs, 0) / 1000,
                                       atomic_exchange(&_maxWriteUs, 0) / 1000, db, packets, atomic_load(&_skipped),
-                                      atomic_load(&_underruns), atomic_load(&_ring.dropped)];
+                                      atomic_load(&_underruns), atomic_load(&_ring.dropped),
+                                      atomic_load(&_txCapRequested), atomic_load(&_txCapEffective),
+                                      atomic_load(&_txPacketBytes), atomic_load(&_droppedLate),
+                                      atomic_load(&_worstLatenessUs), atomic_load(&_eagain),
+                                      atomic_load(&_worstStallUs), atomic_load(&_splits),
+                                      atomic_load(&_recaps)];
 }
 
 - (void)dealloc {
