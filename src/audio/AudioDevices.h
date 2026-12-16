@@ -22,6 +22,19 @@ NS_ASSUME_NONNULL_BEGIN
 + (double)nominalRateOf:(AudioDeviceID)device;
 + (BOOL)setNominalRate:(double)rate of:(AudioDeviceID)device;
 
+// Output scalar volume (0.0..1.0) and mute helpers via CoreAudio (<CoreAudio/AudioHardware.h>).
++ (BOOL)readOutputVolume:(float *)outScalar of:(AudioDeviceID)device;
++ (BOOL)writeOutputVolume:(float)scalar of:(AudioDeviceID)device;
++ (BOOL)readOutputMute:(BOOL *)outMuted of:(AudioDeviceID)device;
++ (BOOL)writeOutputMute:(BOOL)muted of:(AudioDeviceID)device;
+
+// Observes output volume and mute changes on device, invoking handler on queue.
+// Returns an opaque token for removeOutputVolumeListener:, or nil if unavailable.
++ (nullable id)addOutputVolumeListenerOn:(AudioDeviceID)device
+                                   queue:(dispatch_queue_t)queue
+                                 handler:(void (^)(void))handler;
++ (void)removeOutputVolumeListener:(nullable id)token;
+
 @end
 
 NS_ASSUME_NONNULL_END

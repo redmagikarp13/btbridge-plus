@@ -89,6 +89,8 @@ static xpc_object_t peerArgs(NSUUID *device) {
     int64_t _openResult; // last channel-opened event (one open is in flight at a time)
     int64_t _openCID;
     int64_t _openMTU;
+    uint16_t _openPSM;
+    uint16_t _expectedOpenPSM;
     int _openFd;
 }
 
@@ -212,12 +214,21 @@ static xpc_object_t peerArgs(NSUUID *device) {
         break;
     case kEvtChannelOpened: {
         if (![self isWatchedDevice:args]) break;
+        uint16_t psm = (uint16_t)xpc_dictionary_get_int64(args, "kCBMsgArgPSM");
+        xpc_object_t s = xpc_dictionary_get_value(args, "kCBMsgArgSocket");
+        if (_expectedOpenPSM == 0 || psm != _expectedOpenPSM) {
+            if (s && xpc_get_type(s) == XPC_TYPE_FD) {
+                int staleFd = xpc_dictionary_dup_fd(args, "kCBMsgArgSocket");
+                if (staleFd >= 0) close(staleFd);
+            }
+            break;
+        }
         if (_openFd >= 0) close(_openFd);
         _openFd = -1;
+        _openPSM = psm;
         _openResult = xpc_dictionary_get_int64(args, "kCBMsgArgResult");
         _openCID = xpc_dictionary_get_int64(args, "kCBMsgArgCID");
         _openMTU = xpc_dictionary_get_int64(args, "kCBMsgArgOutMTU");
-        xpc_object_t s = xpc_dictionary_get_value(args, "kCBMsgArgSocket");
         if (_openResult == 0 && s && xpc_get_type(s) == XPC_TYPE_FD)
             _openFd = xpc_dictionary_dup_fd(args, "kCBMsgArgSocket");
         dispatch_semaphore_signal(_channelEvent);
@@ -307,14 +318,26 @@ static xpc_object_t peerArgs(NSUUID *device) {
     // land exactly in that gap: draining the semaphore and sending another request would open a
     // second channel on bluetoothd's side (measured: two "New Endpoint created" while we reported
     // result 454) and hide the one we already have. Only a success sets _openFd, so that is the
-    // pending test.
+    // pending test, scoped by _openPSM so a late event from another PSM never poses as this one.
     __block BOOL pending = NO;
     dispatch_sync(_queue, ^{
-        pending = self->_openFd >= 0;
+        if (self->_openFd >= 0 && self->_openPSM == psm) {
+            pending = YES;
+        } else {
+            if (self->_openFd >= 0) {
+                close(self->_openFd);
+                self->_openFd = -1;
+            }
+            self->_openPSM = 0;
+            self->_openResult = 0;
+            self->_openCID = 0;
+            self->_openMTU = 0;
+            self->_expectedOpenPSM = psm;
+            [self drain:self->_channelEvent];
+        }
     });
     if (pending) return YES;
 
-    [self drain:_channelEvent];
     xpc_object_t args = peerArgs(device);
     xpc_dictionary_set_int64(args, "kCBMsgArgPSM", psm);
     xpc_object_t opts = emptyDict();
@@ -341,6 +364,17 @@ static xpc_object_t peerArgs(NSUUID *device) {
     return result;
 }
 
+- (void)clearPendingOpen {
+    dispatch_sync(_queue, ^{
+        if (self->_openFd >= 0) {
+            close(self->_openFd);
+            self->_openFd = -1;
+        }
+        self->_openPSM = 0;
+        self->_expectedOpenPSM = 0;
+    });
+}
+
 - (L2CAPChannel *)takeChannelOrError:(NSError **)error {
     __block L2CAPChannel *ch = nil;
     __block int64_t result;
@@ -350,6 +384,8 @@ static xpc_object_t peerArgs(NSUUID *device) {
             ch = [[L2CAPChannel alloc] initWithFd:self->_openFd cid:(uint16_t)self->_openCID mtu:(uint16_t)self->_openMTU];
             self->_openFd = -1;
         }
+        self->_openPSM = 0;
+        self->_expectedOpenPSM = 0;
     });
     if (!ch && error)
         *error = result == 0 ? makeError(@"bluetoothd opened the channel but sent no socket")
@@ -360,6 +396,7 @@ static xpc_object_t peerArgs(NSUUID *device) {
 - (L2CAPChannel *)openChannelTo:(NSUUID *)device psm:(uint16_t)psm error:(NSError **)error {
     [self watch:device];
     if (![self requestChannel:device psm:psm timeout:15]) {
+        [self clearPendingOpen];
         if (error)
             *error = self.invalidated ? makeError(@"bluetoothd closed the connection")
                                       : makeError(@"no answer to L2CAP open on PSM 0x%x", psm);
@@ -395,6 +432,7 @@ static xpc_object_t peerArgs(NSUUID *device) {
         }
         usleep(15 * 1000); // same cadence as takeOverAVDTP:'s poll loop
     }
+    [self clearPendingOpen];
     if (error) {
         if (self.invalidated)
             *error = makeError(@"bluetoothd closed the connection");
@@ -410,6 +448,16 @@ static xpc_object_t peerArgs(NSUUID *device) {
 }
 
 - (L2CAPChannel *)takeOverAVDTP:(NSUUID *)device error:(NSError **)error {
+    return [self takeOverAVDTP:device avctp:NULL avctpResult:NULL error:error];
+}
+
+- (L2CAPChannel *)takeOverAVDTP:(NSUUID *)device
+                          avctp:(L2CAPChannel * _Nullable * _Nullable)outAVCTP
+                    avctpResult:(nullable int64_t *)outAVCTPResult
+                          error:(NSError **)error {
+    if (outAVCTP) *outAVCTP = nil;
+    if (outAVCTPResult) *outAVCTPResult = 0;
+
     [self watch:device];
     [self drain:_peerDisconnected];
     [self forceDisconnect:device];
@@ -419,8 +467,34 @@ static xpc_object_t peerArgs(NSUUID *device) {
 
     [self connect:device];
     // Poll until the ACL exists. Each attempt fails immediately with kResultNoLink
-    // until then, and the first one after the link is up wins PSM 25.
+    // until then, and the first ones after the link is up win AVCTP (if requested) and AVDTP.
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:kTakeOverWindowSeconds];
+
+    if (outAVCTP != NULL) {
+        while (!self.invalidated && deadline.timeIntervalSinceNow > 0) {
+            if (![self requestChannel:device psm:kPSMAVCTP timeout:1.5]) {
+                if (!self.invalidated) {
+                    if (outAVCTPResult) *outAVCTPResult = -1;
+                    NSLog(@"btbridge: AVCTP (PSM 0x%x) open timed out; continuing with AVDTP", kPSMAVCTP);
+                }
+                break;
+            }
+            int64_t r = [self lastOpenResult];
+            if (r == kResultNoLink) {
+                usleep(15 * 1000);
+                continue;
+            }
+            if (r == 0) {
+                *outAVCTP = [self takeChannelOrError:NULL];
+                if (outAVCTPResult) *outAVCTPResult = 0;
+                break;
+            }
+            if (outAVCTPResult) *outAVCTPResult = r;
+            NSLog(@"btbridge: AVCTP (PSM 0x%x) unavailable (bluetoothd result %lld)", kPSMAVCTP, r);
+            break;
+        }
+    }
+
     BOOL answered = NO;
     while (!self.invalidated && deadline.timeIntervalSinceNow > 0) {
         if (![self requestChannel:device psm:kPSMAVDTP timeout:3]) continue;
@@ -431,12 +505,25 @@ static xpc_object_t peerArgs(NSUUID *device) {
         usleep(15 * 1000);
     }
     if (!answered) {
+        [self clearPendingOpen];
+        if (outAVCTP && *outAVCTP) {
+            [self closeChannelTo:device psm:kPSMAVCTP];
+            *outAVCTP = nil;
+        }
         if (error)
             *error = self.invalidated ? makeError(@"bluetoothd closed the connection")
                                       : makeError(@"the headphones didn't reconnect (are they on and in range?)");
         return nil;
     }
-    return [self takeChannelOrError:error];
+    L2CAPChannel *avdtp = [self takeChannelOrError:error];
+    if (!avdtp) {
+        if (outAVCTP && *outAVCTP) {
+            [self closeChannelTo:device psm:kPSMAVCTP];
+            *outAVCTP = nil;
+        }
+        return nil;
+    }
+    return avdtp;
 }
 
 - (void)closeChannelTo:(NSUUID *)device psm:(uint16_t)psm {

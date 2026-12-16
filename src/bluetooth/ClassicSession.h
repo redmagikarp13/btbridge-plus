@@ -15,6 +15,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 static const uint16_t kPSMAVDTP = 0x19;
+static const uint16_t kPSMAVCTP = 0x17;
 
 // An open L2CAP channel. Owns its socket and closes it on dealloc.
 @interface L2CAPChannel : NSObject
@@ -44,6 +45,14 @@ static const uint16_t kPSMAVDTP = 0x19;
 // signaling channel the moment the ACL exists, before bluetoothd's A2DP service
 // (which starts roughly half a second later) can claim PSM 25.
 - (nullable L2CAPChannel *)takeOverAVDTP:(NSUUID *)device error:(NSError **)error;
+
+// Same take-over sequence, also attempting to claim AVCTP (PSM 0x17) when outAVCTP is
+// non-NULL. AVCTP unavailability or timeout does not abort AVDTP take-over: *outAVCTP
+// stays nil and *outAVCTPResult records bluetoothd's result (or -1 on timeout).
+- (nullable L2CAPChannel *)takeOverAVDTP:(NSUUID *)device
+                                   avctp:(L2CAPChannel * _Nullable * _Nullable)outAVCTP
+                             avctpResult:(nullable int64_t *)outAVCTPResult
+                                   error:(NSError **)error;
 
 - (void)closeChannelTo:(NSUUID *)device psm:(uint16_t)psm;
 

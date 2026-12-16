@@ -4,9 +4,57 @@
 #include <math.h>
 #include <unistd.h>
 
+static const AudioObjectPropertySelector kVirtualMainVolumeSelector = 'vmvc';
+
 static AudioObjectPropertyAddress globalAddress(AudioObjectPropertySelector sel) {
     return (AudioObjectPropertyAddress){sel, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
 }
+
+static AudioObjectPropertyAddress outputAddress(AudioObjectPropertySelector sel) {
+    return (AudioObjectPropertyAddress){sel, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
+}
+
+static BOOL isSettableOutputAddress(AudioDeviceID device, AudioObjectPropertyAddress addr) {
+    if (!AudioObjectHasProperty(device, &addr)) return NO;
+    Boolean settable = false;
+    return AudioObjectIsPropertySettable(device, &addr, &settable) == noErr && settable;
+}
+
+@interface AudioVolumeListenerToken : NSObject {
+@public
+    AudioDeviceID _device;
+    dispatch_queue_t _queue;
+    AudioObjectPropertyListenerBlock _block;
+    AudioObjectPropertyAddress _addresses[2];
+    NSUInteger _count;
+}
+@property(atomic, readwrite) BOOL removed;
+- (void)remove;
+@end
+
+@implementation AudioVolumeListenerToken
+
+- (void)remove {
+    @synchronized(self) {
+        if (self.removed) return;
+        self.removed = YES;
+        if (_device != kAudioObjectUnknown && _block) {
+            for (NSUInteger i = 0; i < _count; i++) {
+                AudioObjectRemovePropertyListenerBlock(_device, &_addresses[i], _queue, _block);
+            }
+        }
+        _count = 0;
+        _device = kAudioObjectUnknown;
+        _queue = nil;
+        _block = nil;
+    }
+}
+
+- (void)dealloc {
+    [self remove];
+}
+
+@end
 
 static NSArray<NSNumber *> *allDevices(void) {
     AudioObjectPropertyAddress addr = globalAddress(kAudioHardwarePropertyDevices);
@@ -99,6 +147,114 @@ static NSString *stringProperty(AudioDeviceID dev, AudioObjectPropertySelector s
     // The change is applied asynchronously.
     for (int i = 0; i < 40 && lround([self nominalRateOf:device]) != lround(rate); i++) usleep(25 * 1000);
     return lround([self nominalRateOf:device]) == lround(rate);
+}
+
++ (BOOL)readOutputVolume:(float *)outScalar of:(AudioDeviceID)device {
+    if (!outScalar || device == kAudioObjectUnknown) return NO;
+    const AudioObjectPropertySelector selectors[2] = {
+        kVirtualMainVolumeSelector,
+        kAudioDevicePropertyVolumeScalar,
+    };
+    for (int i = 0; i < 2; i++) {
+        AudioObjectPropertyAddress addr = outputAddress(selectors[i]);
+        if (!AudioObjectHasProperty(device, &addr)) continue;
+        Float32 val = 0.0f;
+        UInt32 size = sizeof(val);
+        if (AudioObjectGetPropertyData(device, &addr, 0, NULL, &size, &val) == noErr &&
+            size == sizeof(val) && isfinite(val)) {
+            *outScalar = (float)val;
+            return YES;
+        }
+    }
+    return NO;
+}
+
++ (BOOL)writeOutputVolume:(float)scalar of:(AudioDeviceID)device {
+    if (device == kAudioObjectUnknown || !isfinite(scalar)) return NO;
+    if (scalar < 0.0f) scalar = 0.0f;
+    if (scalar > 1.0f) scalar = 1.0f;
+    Float32 val = (Float32)scalar;
+    const AudioObjectPropertySelector selectors[2] = {
+        kVirtualMainVolumeSelector,
+        kAudioDevicePropertyVolumeScalar,
+    };
+    for (int i = 0; i < 2; i++) {
+        AudioObjectPropertyAddress addr = outputAddress(selectors[i]);
+        if (!isSettableOutputAddress(device, addr)) continue;
+        if (AudioObjectSetPropertyData(device, &addr, 0, NULL, sizeof(val), &val) == noErr) return YES;
+    }
+    return NO;
+}
+
++ (BOOL)readOutputMute:(BOOL *)outMuted of:(AudioDeviceID)device {
+    if (!outMuted || device == kAudioObjectUnknown) return NO;
+    AudioObjectPropertyAddress addr = outputAddress(kAudioDevicePropertyMute);
+    if (!AudioObjectHasProperty(device, &addr)) return NO;
+    UInt32 val = 0;
+    UInt32 size = sizeof(val);
+    if (AudioObjectGetPropertyData(device, &addr, 0, NULL, &size, &val) != noErr || size != sizeof(val)) return NO;
+    *outMuted = (val != 0);
+    return YES;
+}
+
++ (BOOL)writeOutputMute:(BOOL)muted of:(AudioDeviceID)device {
+    if (device == kAudioObjectUnknown) return NO;
+    AudioObjectPropertyAddress addr = outputAddress(kAudioDevicePropertyMute);
+    if (!isSettableOutputAddress(device, addr)) return NO;
+    UInt32 val = muted ? 1 : 0;
+    return AudioObjectSetPropertyData(device, &addr, 0, NULL, sizeof(val), &val) == noErr;
+}
+
++ (nullable id)addOutputVolumeListenerOn:(AudioDeviceID)device
+                                   queue:(dispatch_queue_t)queue
+                                 handler:(void (^)(void))handler {
+    if (device == kAudioObjectUnknown || !queue || !handler) return nil;
+
+    AudioObjectPropertyAddress candidates[2];
+    NSUInteger candidateCount = 0;
+
+    AudioObjectPropertyAddress vmvc = outputAddress(kVirtualMainVolumeSelector);
+    AudioObjectPropertyAddress volm = outputAddress(kAudioDevicePropertyVolumeScalar);
+    if (AudioObjectHasProperty(device, &vmvc)) {
+        candidates[candidateCount++] = vmvc;
+    } else if (AudioObjectHasProperty(device, &volm)) {
+        candidates[candidateCount++] = volm;
+    }
+
+    AudioObjectPropertyAddress mute = outputAddress(kAudioDevicePropertyMute);
+    if (AudioObjectHasProperty(device, &mute)) {
+        candidates[candidateCount++] = mute;
+    }
+
+    if (candidateCount == 0) return nil;
+
+    AudioVolumeListenerToken *token = [[AudioVolumeListenerToken alloc] init];
+    token->_device = device;
+    token->_queue = queue;
+
+    void (^copiedHandler)(void) = [handler copy];
+    __weak AudioVolumeListenerToken *weakToken = token;
+    AudioObjectPropertyListenerBlock block = [^(UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses) {
+        AudioVolumeListenerToken *strongToken = weakToken;
+        if (!strongToken || strongToken.removed) return;
+        copiedHandler();
+    } copy];
+    token->_block = block;
+
+    for (NSUInteger i = 0; i < candidateCount; i++) {
+        OSStatus st = AudioObjectAddPropertyListenerBlock(device, &candidates[i], queue, block);
+        if (st != noErr) {
+            [token remove];
+            return nil;
+        }
+        token->_addresses[token->_count++] = candidates[i];
+    }
+    return token;
+}
+
++ (void)removeOutputVolumeListener:(nullable id)token {
+    if (![token isKindOfClass:[AudioVolumeListenerToken class]]) return;
+    [(AudioVolumeListenerToken *)token remove];
 }
 
 @end
