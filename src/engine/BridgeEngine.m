@@ -17,6 +17,7 @@
 #import "AudioDevices.h"
 #import "ClassicSession.h"
 #import "SystemAudioTap.h"
+#include "avrcp.h"
 #include "engine_pacing.h" // codec-agnostic inter-write spacing (spec 010 REQ-3 / plan D-D)
 #include "media_tx.h"
 #include "pcm_ring.h"
@@ -36,6 +37,8 @@ static const double kMaxCatchUpSeconds = 0.050;
 // Peak TPDF dither amplitude (~-90.5 dBFS peak, ~-98 dBFS RMS) injected only on
 // digital silence so sinks do not stall on hundreds of byte-identical zero frames (any codec).
 static const float kSilenceDitherAmplitude = 3.0e-5f;
+// Ignore CoreAudio listener bounce for this window around a headset-initiated write.
+static const uint64_t kAVRCPEchoSuppressMs = 150;
 
 static void applySilenceKeepaliveDither(float *pcm, int sampleCount, uint32_t *rngState) {
     uint32_t s = *rngState ? *rngState : 0x9e3779b9u;
@@ -77,9 +80,11 @@ static BOOL isBluetoothAddress(NSString *address) {
 
 @implementation BridgeEngine {
     dispatch_queue_t _work;
+    dispatch_queue_t _volumeQueue;
     ClassicSession *_session;
     NSUUID *_device;
     L2CAPChannel *_signaling;
+    L2CAPChannel *_avctp;
     A2DPLink *_link;
     SystemAudioTap *_muteTap; // silences the speakers while the headphones change hands
     SystemAudioTap *_tap;     // the capture tap, created once the speakers are the output
@@ -100,8 +105,32 @@ static BOOL isBluetoothAddress(NSString *address) {
     id<NSObject> _activity;
     int _rate;
     int _quality;
+    AudioDeviceID _builtInDevice;
     double _originalBuiltInRate; // restored on teardown
+    float _originalBuiltInVolume;
+    BOOL _hasOriginalBuiltInVolume;
+    BOOL _originalBuiltInMute;
+    BOOL _hasOriginalBuiltInMute;
     NSString *_address;
+
+    // AVRCP absolute volume control (runs on _avrcpThread + _volumeQueue, guarded by _avrcpLock).
+    avrcp_channel _avrcpCh;
+    avrcp_vol_guard _volGuard;
+    pthread_mutex_t _avrcpLock;
+    pthread_t _avrcpThread;
+    BOOL _avrcpRunning;
+    atomic_bool _stopAvrcp;
+    int _avrcpWakePipe[2];
+    id _volumeListenerToken;
+    BOOL _pendingMacSync;
+    uint8_t _pendingMacVol;
+    uint8_t _suppressPreVol;
+    uint8_t _suppressPostVol;
+    uint64_t _suppressUntilMs;
+    atomic_bool _avrcpActive;
+    _Atomic int _avrcpVol;
+    _Atomic int _avrcpOffCode;
+    _Atomic int64_t _avrcpOffDetail;
 
     // Statistics (written by the encoder thread, read for display).
     _Atomic uint64_t _packets;
@@ -133,6 +162,15 @@ static BOOL isBluetoothAddress(NSString *address) {
 - (instancetype)init {
     if ((self = [super init])) {
         _work = dispatch_queue_create("btbridge.engine", NULL);
+        _volumeQueue = dispatch_queue_create("btbridge.volume", NULL);
+        pthread_mutex_init(&_avrcpLock, NULL);
+        _avrcpWakePipe[0] = -1;
+        _avrcpWakePipe[1] = -1;
+        _builtInDevice = kAudioObjectUnknown;
+        atomic_store(&_avrcpActive, false);
+        atomic_store(&_avrcpVol, 0);
+        atomic_store(&_avrcpOffCode, AVRCP_OFF_IDLE);
+        atomic_store(&_avrcpOffDetail, 0);
     }
     return self;
 }
@@ -219,13 +257,18 @@ static BOOL isBluetoothAddress(NSString *address) {
         if (error) *error = engineError(@"this Mac has no built-in audio output to clock the capture from");
         return NO;
     }
+    _builtInDevice = builtIn;
     _originalBuiltInRate = [AudioDevices nominalRateOf:builtIn];
+    _hasOriginalBuiltInVolume = [AudioDevices readOutputVolume:&_originalBuiltInVolume of:builtIn];
+    _hasOriginalBuiltInMute = [AudioDevices readOutputMute:&_originalBuiltInMute of:builtIn];
     _address = address;
     _activity = [NSProcessInfo.processInfo
         beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
                           reason:[NSString stringWithFormat:@"BTBridge %s audio streaming", _codec->name]];
-    [NSUserDefaults.standardUserDefaults setObject:@{@"address" : address, @"builtInRate" : @(_originalBuiltInRate)}
-                                            forKey:kRecoveryKey];
+    NSMutableDictionary *rec = [@{@"address" : address, @"builtInRate" : @(_originalBuiltInRate)} mutableCopy];
+    if (_hasOriginalBuiltInVolume) rec[@"builtInVolume"] = @(_originalBuiltInVolume);
+    if (_hasOriginalBuiltInMute) rec[@"builtInMute"] = @(_originalBuiltInMute ? 1 : 0);
+    [NSUserDefaults.standardUserDefaults setObject:rec forKey:kRecoveryKey];
     if ((_rate != 44100 && _rate != 48000 && _rate != 88200 && _rate != 96000) ||
         ![AudioDevices setNominalRate:_rate of:builtIn]) {
         if (error) *error = engineError(@"the Mac's built-in output can't run at %d Hz", _rate);
@@ -241,17 +284,25 @@ static BOOL isBluetoothAddress(NSString *address) {
     // Retry the full take-over + negotiation when the peer refuses the media channel (454/1804):
     // bluetoothd frequently races PSM 25 in the background on connect, so a fresh ACL/signaling
     // takeover recovers automatically without forcing the user to click Start repeatedly.
+    int64_t avctpRes = 0;
     for (int attempt = 0; attempt < 3; attempt++) {
         if (attempt > 0) usleep(800 * 1000);
-        _signaling = [_session takeOverAVDTP:_device error:error];
+        L2CAPChannel *avctp = nil;
+        avctpRes = 0;
+        _signaling = [_session takeOverAVDTP:_device avctp:&avctp avctpResult:&avctpRes error:error];
+        _avctp = avctp;
         if (!_signaling) {
             NSLog(@"btbridge: take-over failed (%@)%s",
                   (error && *error) ? (*error).localizedDescription : @"?",
                   attempt < 2 ? ", retrying" : "");
             continue;
         }
+        L2CAPChannel *attemptAvctp = avctp;
         _session.channelClosed = ^(uint16_t psm) {
-            if (psm == kPSMAVDTP) [weakSelf lostLink:@"Bluetooth link lost"];
+            BridgeEngine *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (psm == kPSMAVDTP) [strongSelf lostLink:@"Bluetooth link lost"];
+            else if (psm == kPSMAVCTP) [strongSelf avctpChannelClosed:attemptAvctp];
         };
         _session.onInvalidated = ^{
             [weakSelf lostLink:@"bluetoothd restarted"];
@@ -275,6 +326,11 @@ static BOOL isBluetoothAddress(NSString *address) {
         _session.channelClosed = nil;
         _session.onInvalidated = nil;
         _link = nil;
+        if (_avctp) {
+            [_session closeChannelTo:_device psm:kPSMAVCTP];
+            _avctp = nil;
+        }
+        [_session closeChannelTo:_device psm:kPSMAVDTP];
         _signaling = nil;
     }
     if (!_signaling) return NO;
@@ -283,6 +339,9 @@ static BOOL isBluetoothAddress(NSString *address) {
         if (error) *error = engineError(@"the %s encoder couldn't be set up (%d Hz, MTU %u)", _codec->name, _rate, _link.mediaMTU);
         return NO;
     }
+
+    // Start AVRCP absolute volume sync while _muteTap still silences the built-in output.
+    [self startAVRCPControlWithDevice:builtIn avctpResult:avctpRes];
 
     // Clock the capture from the built-in output so a hands-free (HFP) device the
     // headphones might still expose can never become the default route.
@@ -358,6 +417,10 @@ static uint64_t ticksToUs(uint64_t ticks) {
 
 static uint64_t nowUs(void) {
     return ticksToUs(mach_absolute_time());
+}
+
+static uint64_t avrcpNowMs(void) {
+    return nowUs() / 1000ULL;
 }
 
 static uint64_t usToTicks(uint64_t us) {
@@ -616,6 +679,370 @@ static void *encoderMain(void *arg) {
     [self encoderFailed:why];
 }
 
+#pragma mark - AVRCP volume sync
+
+static void *avrcpMain(void *arg) {
+    [(__bridge BridgeEngine *)arg avrcpLoop];
+    return NULL;
+}
+
+static void onAvrcpFrame(void *ctx, const avrcp_msg *msg, const uint8_t *raw, size_t len) {
+    (void)raw;
+    (void)len;
+    [(__bridge BridgeEngine *)ctx handleAvrcpMsg:msg];
+}
+
+- (void)applyRestorePlan:(avrcp_restore_plan)plan toDevice:(AudioDeviceID)device {
+    if (device == kAudioObjectUnknown) return;
+    if (plan.mute_first) {
+        if (plan.write_mute) [AudioDevices writeOutputMute:plan.mute of:device];
+        if (plan.write_vol) [AudioDevices writeOutputVolume:plan.vol of:device];
+    } else {
+        if (plan.write_vol) [AudioDevices writeOutputVolume:plan.vol of:device];
+        if (plan.write_mute) [AudioDevices writeOutputMute:plan.mute of:device];
+    }
+}
+
+- (void)applyHostVolumeFromHeadset:(uint8_t)vol preVol:(uint8_t)preVol {
+    AudioDeviceID dev = _builtInDevice;
+    if (dev == kAudioObjectUnknown) return;
+    pthread_mutex_lock(&_avrcpLock);
+    _suppressPreVol = preVol;
+    _suppressPostVol = vol;
+    _suppressUntilMs = avrcpNowMs() + kAVRCPEchoSuppressMs;
+    pthread_mutex_unlock(&_avrcpLock);
+    if (vol == 0) {
+        [AudioDevices writeOutputMute:YES of:dev];
+        [AudioDevices writeOutputVolume:0.0f of:dev];
+    } else {
+        [AudioDevices writeOutputVolume:avrcp_volume_to_scalar(vol) of:dev];
+        BOOL m = NO;
+        if ([AudioDevices readOutputMute:&m of:dev] && m) {
+            [AudioDevices writeOutputMute:NO of:dev];
+        }
+    }
+}
+
+- (void)failAVRCPStartWithReason:(avrcp_off_reason)reason {
+    atomic_store(&_avrcpActive, false);
+    atomic_store(&_avrcpOffCode, (int)reason);
+    if (_avctp) {
+        [_session closeChannelTo:_device psm:kPSMAVCTP];
+        _avctp = nil;
+    }
+}
+
+- (void)startAVRCPControlWithDevice:(AudioDeviceID)builtIn avctpResult:(int64_t)avctpRes {
+    if (!_avctp) {
+        atomic_store(&_avrcpOffDetail, avctpRes);
+        atomic_store(&_avrcpOffCode, AVRCP_OFF_PSM17_OPEN);
+        atomic_store(&_avrcpActive, false);
+        return;
+    }
+
+    int fd = _avctp.fd;
+    if (fd >= 0) {
+        int fl = fcntl(fd, F_GETFL);
+        if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    avrcp_channel_init(&_avrcpCh, fd);
+    _avrcpCh.trace = getenv("AVRCP_TRACE") != NULL;
+
+    uint8_t initialVol = 0;
+    avrcp_off_reason offReason = AVRCP_OFF_TIMEOUT;
+    if (!avrcp_handshake(&_avrcpCh, 800, &initialVol, &offReason)) {
+        NSLog(@"btbridge: AVRCP disabled (reason=%d)", (int)offReason);
+        [self failAVRCPStartWithReason:offReason];
+        return;
+    }
+
+    [self applyHostVolumeFromHeadset:initialVol preVol:initialVol];
+
+    float actualScalar = avrcp_volume_to_scalar(initialVol);
+    BOOL actualMuted = (initialVol == 0);
+    (void)[AudioDevices readOutputVolume:&actualScalar of:builtIn];
+    (void)[AudioDevices readOutputMute:&actualMuted of:builtIn];
+    uint8_t actualMacVol = avrcp_volume_from_scalar(actualScalar, actualMuted);
+
+    pthread_mutex_lock(&_avrcpLock);
+    avrcp_guard_init(&_volGuard, initialVol, actualMacVol);
+    _pendingMacSync = NO;
+    _suppressUntilMs = 0;
+    pthread_mutex_unlock(&_avrcpLock);
+
+    atomic_store(&_avrcpVol, (int)initialVol);
+    atomic_store(&_avrcpOffCode, AVRCP_OFF_NONE);
+    atomic_store(&_avrcpActive, true);
+
+    if (pipe(_avrcpWakePipe) != 0) {
+        _avrcpWakePipe[0] = -1;
+        _avrcpWakePipe[1] = -1;
+        [self failAVRCPStartWithReason:AVRCP_OFF_CLOSED];
+        return;
+    }
+    for (int i = 0; i < 2; i++) {
+        int fl = fcntl(_avrcpWakePipe[i], F_GETFL);
+        if (fl >= 0) (void)fcntl(_avrcpWakePipe[i], F_SETFL, fl | O_NONBLOCK);
+        int fdFl = fcntl(_avrcpWakePipe[i], F_GETFD);
+        if (fdFl >= 0) (void)fcntl(_avrcpWakePipe[i], F_SETFD, fdFl | FD_CLOEXEC);
+    }
+
+    __weak BridgeEngine *weakSelf = self;
+    _volumeListenerToken = [AudioDevices addOutputVolumeListenerOn:builtIn
+                                                             queue:_volumeQueue
+                                                           handler:^{
+                                                               [weakSelf handleBuiltInVolumeChanged];
+                                                           }];
+
+    atomic_store(&_stopAvrcp, false);
+    if (pthread_create(&_avrcpThread, NULL, avrcpMain, (__bridge void *)self) != 0) {
+        [self stopAVRCPControl];
+        [self failAVRCPStartWithReason:AVRCP_OFF_CLOSED];
+        return;
+    }
+    _avrcpRunning = YES;
+}
+
+- (void)stopAVRCPControl {
+    atomic_store(&_avrcpActive, false);
+    atomic_store(&_stopAvrcp, true);
+    if (_avrcpWakePipe[1] >= 0) {
+        uint8_t b = 1;
+        ssize_t w;
+        do {
+            w = write(_avrcpWakePipe[1], &b, 1);
+        } while (w < 0 && errno == EINTR);
+    }
+    if (_avrcpRunning) {
+        pthread_join(_avrcpThread, NULL);
+        _avrcpRunning = NO;
+    }
+    if (_volumeListenerToken) {
+        [AudioDevices removeOutputVolumeListener:_volumeListenerToken];
+        _volumeListenerToken = nil;
+    }
+    dispatch_sync(_volumeQueue, ^{
+    });
+    for (int i = 0; i < 2; i++) {
+        if (_avrcpWakePipe[i] >= 0) {
+            close(_avrcpWakePipe[i]);
+            _avrcpWakePipe[i] = -1;
+        }
+    }
+}
+
+- (void)handleBuiltInVolumeChanged {
+    if (!atomic_load(&_avrcpActive)) return;
+    AudioDeviceID dev = _builtInDevice;
+    if (dev == kAudioObjectUnknown) return;
+
+    float scalar = 1.0f;
+    BOOL muted = NO;
+    (void)[AudioDevices readOutputVolume:&scalar of:dev];
+    (void)[AudioDevices readOutputMute:&muted of:dev];
+    uint8_t macVol = avrcp_volume_from_scalar(scalar, muted);
+    uint64_t nowMs = avrcpNowMs();
+
+    pthread_mutex_lock(&_avrcpLock);
+    if (!atomic_load(&_avrcpActive)) {
+        pthread_mutex_unlock(&_avrcpLock);
+        return;
+    }
+    if (nowMs <= _suppressUntilMs && (macVol == _suppressPreVol || macVol == _suppressPostVol)) {
+        pthread_mutex_unlock(&_avrcpLock);
+        return;
+    }
+    _pendingMacVol = macVol;
+    _pendingMacSync = YES;
+    int wakeFd = _avrcpWakePipe[1];
+    pthread_mutex_unlock(&_avrcpLock);
+
+    if (wakeFd >= 0) {
+        uint8_t b = 1;
+        ssize_t w;
+        do {
+            w = write(wakeFd, &b, 1);
+        } while (w < 0 && errno == EINTR);
+    }
+}
+
+- (void)avrcpLoop {
+    int sockFd = _avrcpCh.fd;
+    int wakeFd = _avrcpWakePipe[0];
+    if (sockFd < 0) {
+        atomic_store(&_avrcpOffCode, AVRCP_OFF_CLOSED);
+        atomic_store(&_avrcpActive, false);
+        return;
+    }
+    while (!atomic_load(&_stopAvrcp)) {
+        struct pollfd pfds[2] = {
+            {.fd = sockFd, .events = POLLIN, .revents = 0},
+            {.fd = wakeFd, .events = POLLIN, .revents = 0},
+        };
+        nfds_t nfds = (wakeFd >= 0) ? 2 : 1;
+        int pr = poll(pfds, nfds, 250);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            atomic_store(&_avrcpOffCode, AVRCP_OFF_CLOSED);
+            atomic_store(&_avrcpActive, false);
+            break;
+        }
+        if (atomic_load(&_stopAvrcp)) break;
+
+        if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+            uint8_t drain[64];
+            while (read(wakeFd, drain, sizeof(drain)) > 0) {
+            }
+            pthread_mutex_lock(&_avrcpLock);
+            BOOL hasSync = _pendingMacSync;
+            uint8_t macVol = _pendingMacVol;
+            _pendingMacSync = NO;
+            uint8_t sendVol = 0;
+            bool shouldSend = hasSync && avrcp_guard_on_mac_volume(&_volGuard, macVol, avrcpNowMs(), &sendVol);
+            if (shouldSend) atomic_store(&_avrcpVol, (int)sendVol);
+            pthread_mutex_unlock(&_avrcpLock);
+
+            if (shouldSend) {
+                uint8_t frame[32];
+                size_t n = avrcp_build_set_absolute_volume(avrcp_alloc_tx_label(&_avrcpCh), sendVol, frame, sizeof(frame));
+                if (n > 0 && !avrcp_send_frame(&_avrcpCh, frame, n)) {
+                    atomic_store(&_avrcpOffCode, AVRCP_OFF_CLOSED);
+                    atomic_store(&_avrcpActive, false);
+                    break;
+                }
+            }
+        }
+
+        if (pfds[0].revents & POLLNVAL) {
+            atomic_store(&_avrcpOffCode, AVRCP_OFF_CLOSED);
+            atomic_store(&_avrcpActive, false);
+            break;
+        }
+        if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) {
+            int rr = avrcp_read_frames(&_avrcpCh, onAvrcpFrame, (__bridge void *)self);
+            if (rr < 0 || !atomic_load(&_avrcpActive)) {
+                if (rr < 0) {
+                    atomic_store(&_avrcpOffCode, AVRCP_OFF_CLOSED);
+                    atomic_store(&_avrcpActive, false);
+                }
+                break;
+            }
+        }
+    }
+}
+
+- (void)handleAvrcpMsg:(const avrcp_msg *)msg {
+    if (!msg) return;
+    if (!msg->is_response) {
+        if (msg->opcode == AVRCP_OP_PASS_THROUGH) {
+            NSLog(@"btbridge: avrcp PASS THROUGH op=%s (0x%02x) %s",
+                  avrcp_passthrough_op_name(msg->op_id), msg->op_id & 0x7f,
+                  (msg->op_id & 0x80) ? "released" : "pressed");
+        }
+        uint8_t reply[AVRCP_MAX_FRAME];
+        size_t rlen = avrcp_build_command_reply(msg, reply, sizeof(reply));
+        if (rlen > 0 && !avrcp_send_frame(&_avrcpCh, reply, rlen)) {
+            atomic_store(&_avrcpOffCode, AVRCP_OFF_CLOSED);
+            atomic_store(&_avrcpActive, false);
+            return;
+        }
+        return;
+    }
+
+    bool accepted = false;
+    uint8_t rspVol = 0;
+    if (avrcp_parse_set_volume_rsp(msg, &accepted, &rspVol)) {
+        pthread_mutex_lock(&_avrcpLock);
+        avrcp_guard_on_set_response(&_volGuard, accepted, rspVol);
+        atomic_store(&_avrcpVol, (int)_volGuard.current_vol);
+        pthread_mutex_unlock(&_avrcpLock);
+        if (!accepted) {
+            NSLog(@"btbridge: avrcp SetAbsoluteVolume rejected (err=0x%02x)", rspVol);
+        }
+        return;
+    }
+
+    uint8_t rsp = 0;
+    uint8_t hsVol = 0;
+    if (avrcp_parse_volume_notification(msg, &rsp, &hsVol)) {
+        if (rsp == AVRCP_RSP_CHANGED) {
+            AudioDeviceID dev = _builtInDevice;
+            float curScalar = 1.0f;
+            BOOL curMuted = NO;
+            if (dev != kAudioObjectUnknown) {
+                (void)[AudioDevices readOutputVolume:&curScalar of:dev];
+                (void)[AudioDevices readOutputMute:&curMuted of:dev];
+            }
+            uint8_t preVol = avrcp_volume_from_scalar(curScalar, curMuted);
+
+            uint8_t applyVol = 0;
+            pthread_mutex_lock(&_avrcpLock);
+            bool apply = avrcp_guard_on_changed(&_volGuard, hsVol, avrcpNowMs(), &applyVol);
+            atomic_store(&_avrcpVol, (int)hsVol);
+            pthread_mutex_unlock(&_avrcpLock);
+
+            if (apply) {
+                [self applyHostVolumeFromHeadset:applyVol preVol:preVol];
+                if (dev != kAudioObjectUnknown) {
+                    float actualScalar = avrcp_volume_to_scalar(applyVol);
+                    BOOL actualMuted = (applyVol == 0);
+                    (void)[AudioDevices readOutputVolume:&actualScalar of:dev];
+                    (void)[AudioDevices readOutputMute:&actualMuted of:dev];
+                    uint8_t actualMacVol = avrcp_volume_from_scalar(actualScalar, actualMuted);
+                    pthread_mutex_lock(&_avrcpLock);
+                    avrcp_guard_set_mac_baseline(&_volGuard, actualMacVol);
+                    pthread_mutex_unlock(&_avrcpLock);
+                }
+            }
+
+            uint8_t frame[32];
+            size_t n = avrcp_build_register_notification(avrcp_alloc_tx_label(&_avrcpCh),
+                                                         AVRCP_EVENT_VOLUME_CHANGED, 0, frame, sizeof(frame));
+            if (n > 0 && !avrcp_send_frame(&_avrcpCh, frame, n)) {
+                atomic_store(&_avrcpOffCode, AVRCP_OFF_CLOSED);
+                atomic_store(&_avrcpActive, false);
+                return;
+            }
+        }
+        return;
+    }
+}
+
+- (void)avctpChannelClosed:(L2CAPChannel *)channel {
+    dispatch_async(_work, ^{
+        if (self.state != BridgeStateStreaming && self.state != BridgeStateConnecting) return;
+        if (!self->_avctp || self->_avctp != channel) return;
+        [self stopAVRCPControl];
+        self->_avctp = nil;
+        atomic_store(&self->_avrcpOffCode, AVRCP_OFF_CLOSED);
+    });
+}
+
+- (NSString *)avrcpStatValue {
+    if (atomic_load(&_avrcpActive)) {
+        return [NSString stringWithFormat:@"%d/127", atomic_load(&_avrcpVol)];
+    }
+    switch ((avrcp_off_reason)atomic_load(&_avrcpOffCode)) {
+    case AVRCP_OFF_IDLE:
+        return @"off(idle)";
+    case AVRCP_OFF_PSM17_OPEN: {
+        int64_t detail = atomic_load(&_avrcpOffDetail);
+        if (detail < 0) return @"off(psm17_timeout)";
+        return [NSString stringWithFormat:@"off(psm17_%lld)", (long long)detail];
+    }
+    case AVRCP_OFF_NO_VOL_EVENT:
+        return @"off(no_vol_event)";
+    case AVRCP_OFF_TIMEOUT:
+        return @"off(timeout)";
+    case AVRCP_OFF_REJECTED:
+        return @"off(rejected)";
+    case AVRCP_OFF_CLOSED:
+    case AVRCP_OFF_NONE:
+    default:
+        return @"off(closed)";
+    }
+}
+
 #pragma mark - Stop
 
 - (void)stop {
@@ -640,16 +1067,19 @@ static void *encoderMain(void *arg) {
 
 - (void)tearDown {
     [self stopEncoder];
+    NSString *avrcpStat = [self avrcpStatValue];
+    [self stopAVRCPControl];
     if (_started) {
         NSLog(@"btbridge: session ended (packets=%llu skipped=%llu underruns=%llu dropped=%llu maxWrite=%llums "
               @"tx_cap=%llu/%llu tx_pkt=%llu dropped_late=%llu worst_lateness_us=%llu eagain=%llu "
-              @"worst_stall_us=%llu splits=%llu recaps=%llu)",
+              @"worst_stall_us=%llu splits=%llu recaps=%llu avrcp=%@)",
               atomic_load(&_packets), atomic_load(&_skipped), atomic_load(&_underruns),
               atomic_load(&_ring.dropped), atomic_load(&_maxWriteUs) / 1000,
               atomic_load(&_txCapRequested), atomic_load(&_txCapEffective),
               atomic_load(&_txPacketBytes), atomic_load(&_droppedLate),
               atomic_load(&_worstLatenessUs), atomic_load(&_eagain),
-              atomic_load(&_worstStallUs), atomic_load(&_splits), atomic_load(&_recaps));
+              atomic_load(&_worstStallUs), atomic_load(&_splits), atomic_load(&_recaps),
+              avrcpStat);
         _started = nil;
     }
     if (_activity) {
@@ -672,9 +1102,23 @@ static void *encoderMain(void *arg) {
     if (_device) {
         _session.channelClosed = nil;
         _session.onInvalidated = nil;
+        if (_avctp) {
+            [_session closeChannelTo:_device psm:kPSMAVCTP];
+            _avctp = nil;
+        }
         [_session closeChannelTo:_device psm:kPSMAVDTP];
         _signaling = nil;
         [self returnHeadphones];
+    }
+    _avctp = nil;
+    // Restore built-in volume/mute before lifting the taps so audio cannot play at the AVRCP level.
+    if (_builtInDevice != kAudioObjectUnknown) {
+        avrcp_restore_plan plan = avrcp_plan_restore(_hasOriginalBuiltInVolume, _originalBuiltInVolume,
+                                                     _hasOriginalBuiltInMute, _originalBuiltInMute);
+        [self applyRestorePlan:plan toDevice:_builtInDevice];
+        _hasOriginalBuiltInVolume = NO;
+        _hasOriginalBuiltInMute = NO;
+        _builtInDevice = kAudioObjectUnknown;
     }
     // Unmute only now, so audio doesn't play from the speakers in the gap.
     [_tap stop];
@@ -686,6 +1130,9 @@ static void *encoderMain(void *arg) {
     _session = nil;
     _device = nil;
     _address = nil;
+    atomic_store(&_avrcpOffDetail, 0);
+    atomic_store(&_avrcpOffCode, AVRCP_OFF_IDLE);
+    atomic_store(&_avrcpVol, 0);
     [NSUserDefaults.standardUserDefaults removeObjectForKey:kRecoveryKey];
 }
 
@@ -722,8 +1169,19 @@ static void *encoderMain(void *arg) {
             return;
         }
         [self report:BridgeStateStopping message:@"Restoring headphones after an unclean exit…"];
+        AudioDeviceID builtIn = [AudioDevices builtInOutput];
         double rate = [pending[@"builtInRate"] doubleValue];
-        if (rate > 0) [AudioDevices setNominalRate:rate of:[AudioDevices builtInOutput]];
+        if (rate > 0 && builtIn != kAudioObjectUnknown) [AudioDevices setNominalRate:rate of:builtIn];
+        id volObj = pending[@"builtInVolume"];
+        id muteObj = pending[@"builtInMute"];
+        bool hasVol = [volObj isKindOfClass:NSNumber.class];
+        float vol = hasVol ? [(NSNumber *)volObj floatValue] : 0.0f;
+        bool hasMute = [muteObj isKindOfClass:NSNumber.class];
+        bool mute = hasMute ? ([(NSNumber *)muteObj intValue] != 0) : false;
+        if (builtIn != kAudioObjectUnknown && (hasVol || hasMute)) {
+            avrcp_restore_plan plan = avrcp_plan_restore(hasVol, vol, hasMute, mute);
+            [self applyRestorePlan:plan toDevice:builtIn];
+        }
         self->_session = [[ClassicSession alloc] initWithName:@"btbridge" error:NULL];
         self->_device = [self->_session lookupAddress:address connected:NULL error:NULL];
         self->_address = address;
@@ -764,7 +1222,7 @@ static void *encoderMain(void *arg) {
     return [NSString stringWithFormat:@"pkt/s=%.0f cap=%.0f fr/s cb/s=%.0f maxGap=%llums maxWrite=%llums "
                                       @"peak=%.1fdBFS total=%llu skipped=%llu underruns=%llu dropped=%llu "
                                       @"tx_cap=%llu/%llu tx_pkt=%llu dropped_late=%llu worst_lateness_us=%llu "
-                                      @"eagain=%llu worst_stall_us=%llu splits=%llu recaps=%llu",
+                                      @"eagain=%llu worst_stall_us=%llu splits=%llu recaps=%llu avrcp=%@",
                                       intervalPackets * rate, atomic_exchange(&_capturedFrames, 0) * rate,
                                       atomic_exchange(&_callbacks, 0) * rate, atomic_exchange(&_maxCallbackGapUs, 0) / 1000,
                                       atomic_exchange(&_maxWriteUs, 0) / 1000, db, packets, atomic_load(&_skipped),
@@ -773,10 +1231,11 @@ static void *encoderMain(void *arg) {
                                       atomic_load(&_txPacketBytes), atomic_load(&_droppedLate),
                                       atomic_load(&_worstLatenessUs), atomic_load(&_eagain),
                                       atomic_load(&_worstStallUs), atomic_load(&_splits),
-                                      atomic_load(&_recaps)];
+                                      atomic_load(&_recaps), [self avrcpStatValue]];
 }
 
 - (void)dealloc {
+    pthread_mutex_destroy(&_avrcpLock);
     pcm_ring_free(&_ring);
 }
 
