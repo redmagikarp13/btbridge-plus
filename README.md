@@ -121,7 +121,7 @@ While streaming, the Mac's speakers run at the chosen rate; they're restored aft
   an audio device during streaming; use the headphones' own controls.
 - **990 kbps can glitch.** BTBridge's channel doesn't get the radio and Wi-Fi coexistence
   priority macOS gives its own A2DP stream. Use 660 or 330 kbps if you hear dropouts.
-- **LDAC only.** There's no SBC/AAC/aptX fallback.
+- **Default bundle is LDAC-only.** `BTBridge.app` has no SBC/AAC/aptX fallback; aptX classic requires the separate local `make aptx-app` build (`BTBridge-aptx.app`). See [docs/codecs-and-licensing.md](docs/codecs-and-licensing.md) for aptX HD, aptX Adaptive, and patent/licensing boundaries.
 
 ## Troubleshooting
 
@@ -141,7 +141,7 @@ src/codec/        libldac wrapper + RTP packetizer
 src/engine/       BridgeEngine: ties capture, Bluetooth and encoding together
 tools/            caps (list codecs), tone (LDAC test tone), reconnect
 tests/            AVDTP parser tests
-docs/             protocol notes
+docs/             protocol notes, codec & patent/licensing boundaries
 third_party/      libldac (git submodule)
 ```
 
@@ -150,6 +150,10 @@ third_party/      libldac (git submodule)
 BTBridge is free software, licensed under the GNU General Public License v3.0 only
 (`GPL-3.0-only`); see [LICENSE](LICENSE). libldac, in `third_party/libldac`, keeps its
 own Apache-2.0 license, which is compatible with GPLv3.
+
+For details on FFmpeg (`make aptx-app`), aptX HD / aptX Adaptive exclusions, patent
+boundaries, and why further codec/transport work beyond this public baseline is kept
+private, see [docs/codecs-and-licensing.md](docs/codecs-and-licensing.md).
 
 ## Credits
 
