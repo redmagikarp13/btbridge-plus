@@ -157,7 +157,7 @@ CODEC = src/codec/ldac_rtp.c src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c
 # line alone dies in the script, naming libavcodec and libavutil. T6 is the task that wires the
 # adapter into a tool, behind HAVE_FFMPEG.
 APTX_CODEC = src/codec/a2dp_codec_aptx.c
-ENGINE = src/engine/BridgeEngine.m
+ENGINE = src/engine/BridgeEngine.m src/engine/ldac_abr.c
 APP_SRCS = app/main.m app/AppDelegate.m
 HEADERS = $(wildcard src/*/*.h app/*.h)
 

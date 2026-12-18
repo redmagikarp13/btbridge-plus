@@ -38,6 +38,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/socket.h>
@@ -125,6 +126,29 @@ static inline int media_tx_cap_apply(int fd, size_t packet, size_t *requested, s
     if (requested) *requested = packet;
     if (effective) *effective = (size_t)(got < 0 ? 0 : got);
     return 0;
+}
+
+// Non-blocking drain-before-recap probe (Spec 015 REQ-3): checks whether the socket send queue
+// can accept a write (POLLOUT) or hit a terminal error (POLLERR | POLLHUP | POLLNVAL) so a
+// mid-stream SO_SNDBUF re-cap never runs while the previous packet is still sitting in the queue.
+// Returns 1 if ready or terminal error, 0 if queue is still occupied or poll returned EINTR,
+// and -1 if fd < 0 or poll failed with an error other than EINTR.
+static inline int media_tx_recap_ready(int fd) {
+    if (fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct pollfd p = {
+        .fd = fd,
+        .events = POLLOUT,
+        .revents = 0,
+    };
+    int rc = poll(&p, 1, 0);
+    if (rc < 0) {
+        return (errno == EINTR) ? 0 : -1;
+    }
+    if (rc == 0) return 0;
+    return (p.revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL)) ? 1 : 0;
 }
 
 // The deadline of packet index k: t0 + k * period_us, integer arithmetic, no clock inside. Same

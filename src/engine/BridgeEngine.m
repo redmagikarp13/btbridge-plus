@@ -19,6 +19,7 @@
 #import "SystemAudioTap.h"
 #include "avrcp.h"
 #include "engine_pacing.h" // codec-agnostic inter-write spacing (spec 010 REQ-3 / plan D-D)
+#include "ldac_abr.h"
 #include "media_tx.h"
 #include "pcm_ring.h"
 
@@ -105,6 +106,14 @@ static BOOL isBluetoothAddress(NSString *address) {
     id<NSObject> _activity;
     int _rate;
     int _quality;
+    BOOL _autoQuality;
+    dispatch_source_t _abrTimer;
+    int _lastReportedAbrKbps;
+    atomic_bool _abrActive;
+    _Atomic int _abrBitrateKbps;
+    _Atomic uint64_t _abrUpgrades;
+    _Atomic uint64_t _abrDowngrades;
+    _Atomic uint32_t _abrBackoff;
     AudioDeviceID _builtInDevice;
     double _originalBuiltInRate; // restored on teardown
     float _originalBuiltInVolume;
@@ -171,6 +180,11 @@ static BOOL isBluetoothAddress(NSString *address) {
         atomic_store(&_avrcpVol, 0);
         atomic_store(&_avrcpOffCode, AVRCP_OFF_IDLE);
         atomic_store(&_avrcpOffDetail, 0);
+        atomic_store(&_abrActive, false);
+        atomic_store(&_abrBitrateKbps, 0);
+        atomic_store(&_abrUpgrades, 0);
+        atomic_store(&_abrDowngrades, 0);
+        atomic_store(&_abrBackoff, 0);
     }
     return self;
 }
@@ -209,7 +223,13 @@ static BOOL isBluetoothAddress(NSString *address) {
             return;
         }
         self->_codec = codec;
-        self->_quality = quality < 0 || quality > 2 ? 0 : quality;
+        if (quality == BRIDGE_QUALITY_AUTO && codec && codec->step_quality != NULL) {
+            self->_autoQuality = YES;
+            self->_quality = 1; // SQ initial tier
+        } else {
+            self->_autoQuality = NO;
+            self->_quality = (quality >= 0 && quality <= 2) ? quality : 0;
+        }
         self->_rate = sampleRate;
         [self report:BridgeStateConnecting message:@"Connecting…"];
         NSError *err;
@@ -219,9 +239,17 @@ static BOOL isBluetoothAddress(NSString *address) {
             [self report:BridgeStateIdle message:[@"Failed: " stringByAppendingString:why]];
             return;
         }
-        [self report:BridgeStateStreaming
-             message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · %@", codec->name,
-                                                self->_rate / 1000.0, kQualityNames[self->_quality]]];
+        if (self->_autoQuality) {
+            int kbps = atomic_load_explicit(&self->_abrBitrateKbps, memory_order_relaxed);
+            [self report:BridgeStateStreaming
+                 message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · Auto (%d kbps)",
+                                                    codec->name, self->_rate / 1000.0, kbps]];
+        } else {
+            [self report:BridgeStateStreaming
+                 message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · %@", codec->name,
+                                                    self->_rate / 1000.0,
+                                                    kQualityNames[self->_quality]]];
+        }
     });
 }
 
@@ -338,6 +366,23 @@ static BOOL isBluetoothAddress(NSString *address) {
     if (!_encoder) {
         if (error) *error = engineError(@"the %s encoder couldn't be set up (%d Hz, MTU %u)", _codec->name, _rate, _link.mediaMTU);
         return NO;
+    }
+    if (_autoQuality && _codec->step_quality) {
+        int initKbps = _codec->step_quality(_encoder, 0);
+        if (initKbps <= 0) initKbps = ldac_abr_tier_kbps(LDAC_ABR_TIER_SQ, _rate);
+        atomic_store_explicit(&_abrBitrateKbps, initKbps, memory_order_relaxed);
+        atomic_store_explicit(&_abrUpgrades, 0, memory_order_relaxed);
+        atomic_store_explicit(&_abrDowngrades, 0, memory_order_relaxed);
+        atomic_store_explicit(&_abrBackoff, 1, memory_order_relaxed);
+        atomic_store_explicit(&_abrActive, true, memory_order_relaxed);
+        _lastReportedAbrKbps = initKbps;
+    } else {
+        atomic_store_explicit(&_abrActive, false, memory_order_relaxed);
+        atomic_store_explicit(&_abrBitrateKbps, 0, memory_order_relaxed);
+        atomic_store_explicit(&_abrUpgrades, 0, memory_order_relaxed);
+        atomic_store_explicit(&_abrDowngrades, 0, memory_order_relaxed);
+        atomic_store_explicit(&_abrBackoff, 0, memory_order_relaxed);
+        _lastReportedAbrKbps = 0;
     }
 
     // Start AVRCP absolute volume sync while _muteTap still silences the built-in output.
@@ -484,6 +529,37 @@ static void *encoderMain(void *arg) {
     return NULL;
 }
 
+- (void)startABRTimer {
+    [self stopABRTimer];
+    __weak BridgeEngine *weakSelf = self;
+    _abrTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _work);
+    dispatch_source_set_timer(_abrTimer,
+                              dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
+                              250 * NSEC_PER_MSEC,
+                              25 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(_abrTimer, ^{
+        BridgeEngine *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf.state != BridgeStateStreaming || !strongSelf->_codec) return;
+        int kbps = atomic_load_explicit(&strongSelf->_abrBitrateKbps, memory_order_relaxed);
+        if (kbps > 0 && kbps != strongSelf->_lastReportedAbrKbps) {
+            strongSelf->_lastReportedAbrKbps = kbps;
+            [strongSelf report:BridgeStateStreaming
+                       message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · Auto (%d kbps)",
+                                                          strongSelf->_codec->name,
+                                                          strongSelf->_rate / 1000.0, kbps]];
+        }
+    });
+    dispatch_resume(_abrTimer);
+}
+
+- (void)stopABRTimer {
+    if (_abrTimer) {
+        dispatch_source_cancel(_abrTimer);
+        _abrTimer = nil;
+    }
+}
+
 - (BOOL)startEncoder {
     (void)nowUs();
     atomic_store(&_packets, 0);
@@ -505,10 +581,14 @@ static void *encoderMain(void *arg) {
     pcm_ring_skip(&_ring, pcm_ring_available(&_ring));
     atomic_store(&_stopEncoder, false);
     _encoderRunning = pthread_create(&_encoderThread, NULL, encoderMain, (__bridge void *)self) == 0;
+    if (_encoderRunning && _autoQuality) {
+        [self startABRTimer];
+    }
     return _encoderRunning;
 }
 
 - (void)stopEncoder {
+    [self stopABRTimer];
     if (!_encoderRunning) return;
     atomic_store(&_stopEncoder, true);
     pthread_join(_encoderThread, NULL);
@@ -549,6 +629,13 @@ static void *encoderMain(void *arg) {
         &_droppedLate,    &_worstLatenessUs, &_eagain,
         &_worstStallUs,   &_splits,          &_recaps,
     };
+    ldac_abr_state abr;
+    if (_autoQuality) ldac_abr_init(&abr);
+    uint64_t winStartUs = t0Us;
+    uint64_t winPacketsBase = 0;
+    uint64_t winEagainBase = 0;
+    uint64_t winDropsBase = 0;
+    uint64_t winMaxStallUs = 0;
 
     while (!atomic_load(&_stopEncoder) && !_link.interrupted) {
         uint64_t loopNowUs = nowUs();
@@ -616,15 +703,44 @@ static void *encoderMain(void *arg) {
             if (atomic_load(&_stopEncoder) || _link.interrupted) break;
 
             uint64_t writeStartUs = nowUs();
+            if (tx.cap_effective != 0 && tx.pending == 0 && (size_t)n != tx.cap_effective) {
+                uint64_t budgetLimit =
+                    deadlineUs > UINT64_MAX - periodUs ? UINT64_MAX : deadlineUs + periodUs;
+                while (!atomic_load(&_stopEncoder) && !_link.interrupted) {
+                    uint64_t nu = nowUs();
+                    if (nu > budgetLimit) break;
+                    int ready = media_tx_recap_ready(fd);
+                    if (ready != 0) break;
+                    if (nu >= lastAcceptUs && (nu - lastAcceptUs) >= kMediaWriteStallUs) {
+                        [self encoderFailed:@"headphones stopped accepting audio"];
+                        return;
+                    }
+                    uint64_t stallUs = nu > deadlineUs ? (nu - deadlineUs) : 0;
+                    if (stallUs > winMaxStallUs) winMaxStallUs = stallUs;
+                    int ms = engine_pacing_poll_timeout_ms(
+                        nu, deadlineUs, periodUs, MEDIA_TX_LATENESS_BUDGET_PACKETS, 100);
+                    if (ms > 0) {
+                        struct pollfd p = {fd, POLLOUT, 0};
+                        poll(&p, 1, ms);
+                        uint64_t afterUs = nowUs();
+                        uint64_t afterStallUs = afterUs > deadlineUs ? (afterUs - deadlineUs) : 0;
+                        if (afterStallUs > winMaxStallUs) winMaxStallUs = afterStallUs;
+                    }
+                }
+                if (atomic_load(&_stopEncoder) || _link.interrupted) break;
+            }
             size_t off = 0;
             BOOL dropped = NO;
             for (;;) {
                 if (atomic_load(&_stopEncoder) || _link.interrupted) break;
+                uint64_t attemptUs = nowUs();
                 media_tx_result r = media_tx_write_packet(
                     fd, pkt + off, tx.pending ? tx.pending : (size_t)n - off, deadlineUs, periodUs,
-                    nowUs(), &tx);
+                    attemptUs, &tx);
                 syncMediaTxStats(&txStats, &tx, (size_t)n);
                 if (r == MEDIA_TX_ACCEPTED) {
+                    uint64_t stallUs = attemptUs > deadlineUs ? (attemptUs - deadlineUs) : 0;
+                    if (stallUs > winMaxStallUs) winMaxStallUs = stallUs;
                     break;
                 } else if (r == MEDIA_TX_SHORT) {
                     off = (size_t)n - tx.pending;
@@ -634,6 +750,8 @@ static void *encoderMain(void *arg) {
                     break;
                 } else if (r == MEDIA_TX_EAGAIN) {
                     uint64_t nu = nowUs();
+                    uint64_t stallUs = nu > deadlineUs ? (nu - deadlineUs) : 0;
+                    if (stallUs > winMaxStallUs) winMaxStallUs = stallUs;
                     if (nu >= lastAcceptUs && (nu - lastAcceptUs) >= kMediaWriteStallUs) {
                         [self encoderFailed:@"headphones stopped accepting audio"];
                         return;
@@ -643,6 +761,9 @@ static void *encoderMain(void *arg) {
                     if (ms > 0) {
                         struct pollfd p = {fd, POLLOUT, 0};
                         poll(&p, 1, ms);
+                        uint64_t afterUs = nowUs();
+                        uint64_t afterStallUs = afterUs > deadlineUs ? (afterUs - deadlineUs) : 0;
+                        if (afterStallUs > winMaxStallUs) winMaxStallUs = afterStallUs;
                     }
                     continue;
                 } else if (r == MEDIA_TX_CAP_MISMATCH) {
@@ -660,6 +781,41 @@ static void *encoderMain(void *arg) {
                 atomicMax(&_maxWriteUs, doneUs >= writeStartUs ? (doneUs - writeStartUs) : 0);
                 atomic_fetch_add(&_packets, 1);
                 atomic_fetch_add(&_bytes, (uint64_t)n);
+            }
+            if (_autoQuality) {
+                uint64_t winNowUs = nowUs();
+                if (winNowUs >= winStartUs && (winNowUs - winStartUs) >= LDAC_ABR_WINDOW_US) {
+                    uint64_t dp = tx.packets - winPacketsBase;
+                    uint64_t de = tx.eagain - winEagainBase;
+                    uint64_t dd = tx.dropped_late - winDropsBase;
+                    ldac_abr_window win = {
+                        .delta_packets = dp > UINT32_MAX ? UINT32_MAX : (uint32_t)dp,
+                        .delta_eagain = de > UINT32_MAX ? UINT32_MAX : (uint32_t)de,
+                        .delta_dropped_late = dd > UINT32_MAX ? UINT32_MAX : (uint32_t)dd,
+                        .window_max_stall_us = winMaxStallUs,
+                    };
+                    winStartUs = winNowUs;
+                    winPacketsBase = tx.packets;
+                    winEagainBase = tx.eagain;
+                    winDropsBase = tx.dropped_late;
+                    winMaxStallUs = 0;
+                    int delta = ldac_abr_update(&abr, &win);
+                    if (delta != 0) {
+                        int kbps = _codec->step_quality(_encoder, delta);
+                        if (kbps > 0) {
+                            atomic_store_explicit(&_abrBitrateKbps, kbps, memory_order_relaxed);
+                            atomic_store_explicit(&_abrUpgrades, (uint64_t)abr.upgrades,
+                                                  memory_order_relaxed);
+                            atomic_store_explicit(&_abrDowngrades, (uint64_t)abr.downgrades,
+                                                  memory_order_relaxed);
+                            atomic_store_explicit(&_abrBackoff, (uint32_t)abr.penalty,
+                                                  memory_order_relaxed);
+                        }
+                    } else {
+                        atomic_store_explicit(&_abrBackoff, (uint32_t)abr.penalty,
+                                              memory_order_relaxed);
+                    }
+                }
             }
         }
         usleep(500);
@@ -1043,6 +1199,17 @@ static void onAvrcpFrame(void *ctx, const avrcp_msg *msg, const uint8_t *raw, si
     }
 }
 
+- (NSString *)abrStatValue {
+    if (!atomic_load_explicit(&_abrActive, memory_order_relaxed)) {
+        return @"abr=off";
+    }
+    return [NSString stringWithFormat:@"abr=auto(%dk,up=%llu,down=%llu,backoff=%u)",
+                                      atomic_load_explicit(&_abrBitrateKbps, memory_order_relaxed),
+                                      atomic_load_explicit(&_abrUpgrades, memory_order_relaxed),
+                                      atomic_load_explicit(&_abrDowngrades, memory_order_relaxed),
+                                      atomic_load_explicit(&_abrBackoff, memory_order_relaxed)];
+}
+
 #pragma mark - Stop
 
 - (void)stop {
@@ -1067,19 +1234,21 @@ static void onAvrcpFrame(void *ctx, const avrcp_msg *msg, const uint8_t *raw, si
 
 - (void)tearDown {
     [self stopEncoder];
+    [self stopABRTimer];
     NSString *avrcpStat = [self avrcpStatValue];
+    NSString *abrStat = [self abrStatValue];
     [self stopAVRCPControl];
     if (_started) {
         NSLog(@"btbridge: session ended (packets=%llu skipped=%llu underruns=%llu dropped=%llu maxWrite=%llums "
               @"tx_cap=%llu/%llu tx_pkt=%llu dropped_late=%llu worst_lateness_us=%llu eagain=%llu "
-              @"worst_stall_us=%llu splits=%llu recaps=%llu avrcp=%@)",
+              @"worst_stall_us=%llu splits=%llu recaps=%llu avrcp=%@ %@)",
               atomic_load(&_packets), atomic_load(&_skipped), atomic_load(&_underruns),
               atomic_load(&_ring.dropped), atomic_load(&_maxWriteUs) / 1000,
               atomic_load(&_txCapRequested), atomic_load(&_txCapEffective),
               atomic_load(&_txPacketBytes), atomic_load(&_droppedLate),
               atomic_load(&_worstLatenessUs), atomic_load(&_eagain),
               atomic_load(&_worstStallUs), atomic_load(&_splits), atomic_load(&_recaps),
-              avrcpStat);
+              avrcpStat, abrStat);
         _started = nil;
     }
     if (_activity) {
@@ -1133,6 +1302,13 @@ static void onAvrcpFrame(void *ctx, const avrcp_msg *msg, const uint8_t *raw, si
     atomic_store(&_avrcpOffDetail, 0);
     atomic_store(&_avrcpOffCode, AVRCP_OFF_IDLE);
     atomic_store(&_avrcpVol, 0);
+    _autoQuality = NO;
+    _lastReportedAbrKbps = 0;
+    atomic_store_explicit(&_abrActive, false, memory_order_relaxed);
+    atomic_store_explicit(&_abrBitrateKbps, 0, memory_order_relaxed);
+    atomic_store_explicit(&_abrUpgrades, 0, memory_order_relaxed);
+    atomic_store_explicit(&_abrDowngrades, 0, memory_order_relaxed);
+    atomic_store_explicit(&_abrBackoff, 0, memory_order_relaxed);
     [NSUserDefaults.standardUserDefaults removeObjectForKey:kRecoveryKey];
 }
 
@@ -1222,7 +1398,7 @@ static void onAvrcpFrame(void *ctx, const avrcp_msg *msg, const uint8_t *raw, si
     return [NSString stringWithFormat:@"pkt/s=%.0f cap=%.0f fr/s cb/s=%.0f maxGap=%llums maxWrite=%llums "
                                       @"peak=%.1fdBFS total=%llu skipped=%llu underruns=%llu dropped=%llu "
                                       @"tx_cap=%llu/%llu tx_pkt=%llu dropped_late=%llu worst_lateness_us=%llu "
-                                      @"eagain=%llu worst_stall_us=%llu splits=%llu recaps=%llu avrcp=%@",
+                                      @"eagain=%llu worst_stall_us=%llu splits=%llu recaps=%llu avrcp=%@ %@",
                                       intervalPackets * rate, atomic_exchange(&_capturedFrames, 0) * rate,
                                       atomic_exchange(&_callbacks, 0) * rate, atomic_exchange(&_maxCallbackGapUs, 0) / 1000,
                                       atomic_exchange(&_maxWriteUs, 0) / 1000, db, packets, atomic_load(&_skipped),
@@ -1231,10 +1407,14 @@ static void onAvrcpFrame(void *ctx, const avrcp_msg *msg, const uint8_t *raw, si
                                       atomic_load(&_txPacketBytes), atomic_load(&_droppedLate),
                                       atomic_load(&_worstLatenessUs), atomic_load(&_eagain),
                                       atomic_load(&_worstStallUs), atomic_load(&_splits),
-                                      atomic_load(&_recaps), [self avrcpStatValue]];
+                                      atomic_load(&_recaps), [self avrcpStatValue], [self abrStatValue]];
 }
 
 - (void)dealloc {
+    if (_abrTimer) {
+        dispatch_source_cancel(_abrTimer);
+        _abrTimer = nil;
+    }
     pthread_mutex_destroy(&_avrcpLock);
     pcm_ring_free(&_ring);
 }

@@ -36,6 +36,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -78,11 +79,13 @@
 //   case 11 cumulative priming   6 (priming blocks=4,1,1,1 produces monotonic deadlines and 0 drops;
 //                                  LDAC q0/q1/q2 frame accumulation stays exact)
 //   case 12 first-cap refusal   12 (4 kernel clamp, 4 pre-occupied queue, 4 invalid inputs)
+//   case 13 drain before recap  16 (5 ready-probe unit checks, 7 guarded 673<->669 alternation,
+//                                   4 unguarded 673+669=1342 B fusion control)
 //   [meta] self-count           1
 // The number is pinned so a case that returns early, or a row silently skipped, trips the [meta]
 // guard even when every check that did run passed. Each early return adds the assertions its case
 // would have executed, so a bail reports the shortfall instead of hiding it.
-#define kExpectedAssertions 199
+#define kExpectedAssertions 215
 
 static int checks;
 static int failures;
@@ -1200,6 +1203,135 @@ static void case_first_cap_divergence_refusal(void) {
     close(sv[1]);
 }
 
+// ---------------------------------------------------------------------------
+// Case 13: drain-before-recap guard (Spec 015 REQ-3). Alternating 673 -> 669 -> 673 while polling
+// media_tx_recap_ready(fd) on POLLOUT keeps merges == 0, shorts == 0, and splits == recaps;
+// without that guard, re-capping 673 -> 669 while 673 B is still queued lets 673 + 669 = 1342 B
+// accumulate and fuse into an 895 B read on the consumer.
+// ---------------------------------------------------------------------------
+static void case_drain_before_recap(void) {
+    static unsigned char pkt[4096];
+    static unsigned char rd[kReaderChunk];
+    fill_packet(pkt, sizeof pkt);
+
+    // Part A: unit checks for media_tx_recap_ready(fd).
+    expect_true("case13 media_tx_recap_ready(-1) returns -1", media_tx_recap_ready(-1) == -1);
+    int sv[2];
+    if (open_pair(sv) != 0) {
+        checks += 15; failures += 15;
+        return;
+    }
+    size_t req = 0, eff = 0;
+    media_tx_cap_apply(sv[0], 673, &req, &eff);
+    expect_true("case13 empty queue is ready for re-cap", media_tx_recap_ready(sv[0]) == 1);
+    media_tx_counts uc;
+    memset(&uc, 0, sizeof uc);
+    uc.cap_requested = req;
+    uc.cap_effective = eff;
+    const uint64_t t0 = 1000000;
+    media_tx_result ur = media_tx_write_packet(sv[0], pkt, 673, t0, kPeriodUs, t0, &uc);
+    expect_true("case13 673 B queued", ur == MEDIA_TX_ACCEPTED && peer_queued(sv[1]) == 673);
+    expect_true("case13 occupied queue reports not ready (0)", media_tx_recap_ready(sv[0]) == 0);
+    ssize_t ug = read(sv[1], rd, sizeof rd);
+    expect_true("case13 drained queue reports ready (1)",
+                ug == 673 && media_tx_recap_ready(sv[0]) == 1);
+    close(sv[0]);
+    close(sv[1]);
+
+    // Part B: guarded 673 -> 669 -> 673 sequence against the 895 B reader.
+    static const size_t seq[] = {673, 669, 673, 669, 673, 669, 673, 669, 673, 669, 673, 669};
+    const int count = (int)(sizeof seq / sizeof seq[0]);
+    harness h;
+    if (harness_open(&h, 673, 0) != 0) {
+        checks += 11; failures += 11;
+        return;
+    }
+    uint64_t poll_waits = 0;
+    size_t expected_bytes = 0;
+    long waited = 0;
+    int sent = 0;
+    for (int i = 0; i < count && waited < kWaitBudgetUs; i++) {
+        size_t len = seq[i];
+        expected_bytes += len;
+        uint64_t d = media_tx_deadline_us(t0, (uint64_t)i, kPeriodUs);
+        if (h.counts.cap_effective != 0 && h.counts.pending == 0 &&
+            len != h.counts.cap_effective) {
+            while (waited < kWaitBudgetUs) {
+                int ready = media_tx_recap_ready(h.sv[0]);
+                if (ready != 0) break;
+                poll_waits++;
+                struct pollfd p = {.fd = h.sv[0], .events = POLLOUT, .revents = 0};
+                uint64_t w0 = monotonic_us();
+                poll(&p, 1, 100);
+                uint64_t w1 = monotonic_us();
+                waited += (long)(w1 >= w0 ? (w1 - w0) : 0) + 1;
+            }
+        }
+        while (waited < kWaitBudgetUs) {
+            media_tx_result r = media_tx_write_packet(h.sv[0], pkt, len, d, kPeriodUs, d,
+                                                      &h.counts);
+            if (r == MEDIA_TX_ACCEPTED) {
+                sent++;
+                break;
+            } else if (r == MEDIA_TX_EAGAIN) {
+                struct pollfd p = {.fd = h.sv[0], .events = POLLOUT, .revents = 0};
+                uint64_t w0 = monotonic_us();
+                poll(&p, 1, 100);
+                uint64_t w1 = monotonic_us();
+                waited += (long)(w1 >= w0 ? (w1 - w0) : 0) + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    int stuck = wait_until_drained(&h);
+    harness_close(&h);
+
+    size_t merges = 0, shorts = 0, exact = 0;
+    int nread = h.r.count < kMaxReads ? h.r.count : kMaxReads;
+    for (int i = 0; i < nread; i++) {
+        size_t want = (i < count) ? seq[i] : 673;
+        if (h.r.len[i] > want) merges++;
+        else if (h.r.len[i] < want) shorts++;
+        else exact++;
+    }
+    expect_u64("case13 guarded: all 12 alternating packets sent", (uint64_t)sent, (uint64_t)count);
+    expect_u64("case13 guarded: reader observed 12 individual reads", (uint64_t)h.r.count,
+               (uint64_t)count);
+    expect_u64("case13 guarded: merges == 0", (uint64_t)merges, 0);
+    expect_u64("case13 guarded: shorts == 0", (uint64_t)shorts, 0);
+    expect_true("case13 guarded: every read matched expected 673/669 length and conserved bytes",
+                exact == (size_t)count && !h.r.overflow && !stuck && h.r.bytes == expected_bytes);
+    expect_true("case13 guarded: splits == recaps and recaps == 11",
+                h.counts.recaps == (uint64_t)(count - 1) && h.counts.splits == h.counts.recaps);
+    expect_true("case13 guarded: media_tx_recap_ready waited on POLLOUT when occupied",
+                poll_waits >= 1);
+
+    // Part C: negative control without media_tx_recap_ready while 673 B is held in the queue.
+    harness ctrl;
+    if (harness_open(&ctrl, 673, 1) != 0) {
+        checks += 4; failures += 4;
+        return;
+    }
+    media_tx_result cr0 = media_tx_write_packet(ctrl.sv[0], pkt, 673, t0, kPeriodUs, t0,
+                                                &ctrl.counts);
+    expect_true("case13 control: initial 673 B packet accepted",
+                cr0 == MEDIA_TX_ACCEPTED && peer_queued(ctrl.sv[1]) == 673);
+    uint64_t cd1 = media_tx_deadline_us(t0, 1, kPeriodUs);
+    media_tx_result cr1 = media_tx_write_packet(ctrl.sv[0], pkt, 669, cd1, kPeriodUs, cd1,
+                                                &ctrl.counts);
+    expect_true("case13 control: unguarded 669 B re-cap accepted over occupied queue",
+                cr1 == MEDIA_TX_ACCEPTED && ctrl.counts.recaps == 1 && ctrl.counts.splits == 1);
+    expect_u64("case13 control: queue holds 673 + 669 = 1342 B at once",
+               (uint64_t)peer_queued(ctrl.sv[1]), 673 + 669);
+    atomic_store(&ctrl.r.paused, 0);
+    int ctrl_stuck = wait_until_drained(&ctrl);
+    harness_close(&ctrl);
+    expect_true("case13 control: reader fused into 895 B chunk without drain guard",
+                !ctrl_stuck && ctrl.r.count >= 2 && ctrl.r.len[0] == kReaderChunk &&
+                    ctrl.r.bytes == 673 + 669);
+}
+
 int main(void) {
     // 1. whole-or-nothing, at the wire length and at a length nothing here is hard-coded for.
     case_whole_or_nothing(kPacketBytes);
@@ -1226,6 +1358,7 @@ int main(void) {
     case_drop_before_recap(kPacketBytes);
     case_cumulative_priming();
     case_first_cap_divergence_refusal();
+    case_drain_before_recap();
 
     // [meta] self-count, the guard tests/test_engine_pacing.c uses: a case that bailed out early
     // (socketpair failure, thread that would not start) trips here even when everything that did run
