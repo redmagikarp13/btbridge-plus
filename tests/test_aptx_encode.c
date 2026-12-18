@@ -41,12 +41,13 @@
 //     window inside our allocation - which is the same fact, stated in terms libavutil cannot
 //     change under us.
 //
-// Assertion inventory (kExpectedAssertions 11): identity (1), the two geometry groups (2,3),
-// matches() over four endpoints (4), create at the two profile rates (5), create refused at a rate
-// outside them (6), destroy(NULL) (7), the capacity gate (8), the 200 call geometry (9), the
-// no-allocation structural pin (10) and the round-trip oracle (11). Four numbers are printed: the
-// payload count, the SNR, the DC offset and the impulse group delay. The [meta] guard at the end of
-// main() is not counted; as in tests/test_codec_aptx.c it only proves those 11 ran.
+// Assertion inventory (kExpectedAssertions 12): identity (1), step_quality NULL (2), the two
+// geometry groups (3,4), matches() over four endpoints (5), create at the two profile rates (6),
+// create refused at a rate outside them (7), destroy(NULL) (8), the capacity gate (9), the 200
+// call geometry (10), the no-allocation structural pin (11) and the round-trip oracle (12). Four
+// numbers are printed: the payload count, the SNR, the DC offset and the impulse group delay. The
+// [meta] guard at the end of main() is not counted; as in tests/test_codec_aptx.c it only proves
+// those 12 ran.
 
 #include <math.h>
 #include <stdint.h>
@@ -63,7 +64,7 @@
 
 // Total assertions main() must execute. Breakdown in the header comment above; the [meta] guard
 // below is what proves this number, not this comment.
-#define kExpectedAssertions 11
+#define kExpectedAssertions 12
 
 #define kSentinel 0x5c // fills every output buffer before a call that must not write
 
@@ -302,6 +303,7 @@ static void check_identity(void) {
                 strcmp(vt->name, "aptX") == 0 && vt->codec_type == A2DP_CODEC_VENDOR &&
                     vt->vendor_id == 0x0000004fu && vt->vendor_codec_id == 0x0001 &&
                     vt->matches == a2dp_codec_match_ids);
+    expect_true("[E] step_quality is NULL for fixed-rate aptX classic", vt->step_quality == NULL);
 
     // samples per channel one encode() consumes (aptx_rtp.h, measured against the encoder's frame
     // emission) and the one octet of codec information select_config writes.
@@ -654,8 +656,8 @@ int main(void) {
     check_oracle();
 
     // Self-counting guard, the shape tests/test_codec_aptx.c and tests/test_aptx_scale.c use: the
-    // guard does not count itself, so the number printed is the 11 checks this file makes about the
-    // adapter and not 12.
+    // guard does not count itself, so the number printed is the 12 checks this file makes about the
+    // adapter and not 13.
     if (checks != kExpectedAssertions) {
         printf("FAIL: [meta] assertions executed %d != kExpectedAssertions %d\n", checks,
                kExpectedAssertions);

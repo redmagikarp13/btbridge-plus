@@ -42,6 +42,7 @@
 // No error string is duplicated here. tests/test_codec_golden.c owns them (REQ-7); the
 // labels below only name the A2DPLink.m line a refusal routes to today.
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,11 +58,11 @@
 #include "avdtp_fixtures.h"
 
 // Total assertions main() must execute, counting the self-check itself. Breakdown, so a
-// future edit knows what it is changing: check_identity 7, check_geometry 8,
-// check_matches 17, check_select_config 53, check_create_encode 8, [meta] 1.
+// future edit knows what it is changing: check_identity 8, check_geometry 8,
+// check_matches 17, check_select_config 53, check_create_encode 8, check_step_quality 21, [meta] 1.
 // The [meta] line below is what proves this number, not this comment: it compares the count
 // that actually ran against the define, and the T2 fix round caught two wrong guesses here.
-#define kExpectedAssertions 94
+#define kExpectedAssertions 116
 
 #define kSentinel 0xa5       // fills every output buffer before a call that may refuse
 #define kLenSentinel 0xa5a5u // fills *out_len before a call that may refuse
@@ -171,6 +172,7 @@ static void check_identity(void) {
                 a2dp_codec_ldac.matches != NULL && a2dp_codec_ldac.select_config != NULL &&
                     a2dp_codec_ldac.create != NULL && a2dp_codec_ldac.encode != NULL &&
                     a2dp_codec_ldac.destroy != NULL);
+    expect_true("[E] step_quality is present on a2dp_codec_ldac", a2dp_codec_ldac.step_quality != NULL);
 }
 
 // ---------------------------------------------------------------------------
@@ -586,12 +588,198 @@ static void check_create_encode(void) {
     a2dp_codec_ldac.destroy(NULL);
 }
 
+// ---------------------------------------------------------------------------
+// Spec 015 T2 (REQ-2): five-step LDAC quality stepping on packet boundaries.
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    int delta;
+    int want_kbps;
+    int want_len;
+    uint8_t want_nfrm;
+} ldac_step_expect;
+
+typedef struct {
+    int has_prev;
+    uint16_t prev_seq;
+    uint32_t prev_ts;
+    uint32_t prev_pkt_samples;
+    uint32_t cur_samples;
+} rtp_stream_check;
+
+static uint16_t read_be16(const uint8_t *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
+
+static uint32_t read_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+// Encodes one packet worth of PCM and verifies its RTP framing, packet length and frame count.
+// Returns 1 on a valid packet matching (want_len, want_nfrm), 0 on failure.
+static int encode_and_verify_packet(a2dp_codec *e, rtp_stream_check *s, int want_len, uint8_t want_nfrm) {
+    uint8_t out[LDAC_RTP_MAX_PACKET];
+    for (int calls = 0; calls < 32; calls++) {
+        int n = a2dp_codec_ldac.encode(e, kPcm, out, sizeof out);
+        if (n < 0) return 0;
+        s->cur_samples += LDAC_RTP_FRAMES;
+        if (n == 0) continue;
+
+        if (n < 669 || n != want_len) {
+            printf("FAIL: [E] step_quality packet len=%d, want=%d (nfrm=%u)\n", n, want_len,
+                   (unsigned)(out[12] & 0x0f));
+            return 0;
+        }
+        if (out[0] != 0x80 || out[1] != 96) {
+            printf("FAIL: [E] step_quality RTP header %02x %02x\n", out[0], out[1]);
+            return 0;
+        }
+        if ((out[12] & 0x0f) != want_nfrm) {
+            printf("FAIL: [E] step_quality frame count=%u, want=%u (len=%d)\n",
+                   (unsigned)(out[12] & 0x0f), (unsigned)want_nfrm, n);
+            return 0;
+        }
+        uint16_t seq = read_be16(out + 2);
+        uint32_t ts = read_be32(out + 4);
+        if (s->has_prev) {
+            if (seq != (uint16_t)(s->prev_seq + 1u)) {
+                printf("FAIL: [E] step_quality RTP seq=%u, want=%u\n", (unsigned)seq,
+                       (unsigned)(uint16_t)(s->prev_seq + 1u));
+                return 0;
+            }
+            if (ts != (uint32_t)(s->prev_ts + s->prev_pkt_samples)) {
+                printf("FAIL: [E] step_quality RTP ts=%u, want=%u (prev_samples=%u)\n", ts,
+                       (uint32_t)(s->prev_ts + s->prev_pkt_samples), s->prev_pkt_samples);
+                return 0;
+            }
+        }
+        s->has_prev = 1;
+        s->prev_seq = seq;
+        s->prev_ts = ts;
+        s->prev_pkt_samples = s->cur_samples;
+        s->cur_samples = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int run_ladder_at_rate(int sample_rate, int mid_packet) {
+    static const ldac_step_expect kLadder[] = {
+        { 1, 990, 673, 2}, // SQ -> HQ
+        { 1, 990, 673, 2}, // clamp at HQ
+        {-1, 660, 673, 3}, // HQ -> SQ
+        {-1, 492, 669, 4}, // SQ -> Q0
+        {-1, 396, 673, 5}, // Q0 -> Q1
+        {-1, 330, 673, 6}, // Q1 -> MQ
+        {-1, 330, 673, 6}, // clamp at MQ
+        { 1, 396, 673, 5}, // MQ -> Q1
+        { 1, 492, 669, 4}, // Q1 -> Q0
+        { 1, 660, 673, 3}, // Q0 -> SQ
+        {-2, 396, 673, 5}, // multi-step SQ -> Q1
+        { 2, 660, 673, 3}, // multi-step Q1 -> SQ
+    };
+
+    a2dp_codec *e = a2dp_codec_ldac.create(sample_rate, 1, LDAC_RTP_MIN_MTU);
+    if (!e) return 0;
+
+    int ok = (a2dp_codec_ldac.step_quality(e, 0) == 660);
+    rtp_stream_check s = {0};
+    int cur_len = 673;
+    uint8_t cur_nfrm = 3;
+
+    // Emit two initial packets at SQ before stepping.
+    for (int p = 0; ok && p < 2; p++) ok = encode_and_verify_packet(e, &s, cur_len, cur_nfrm);
+
+    for (size_t i = 0; ok && i < sizeof kLadder / sizeof kLadder[0]; i++) {
+        if (mid_packet) {
+            uint8_t scratch[LDAC_RTP_MAX_PACKET];
+            int n0 = a2dp_codec_ldac.encode(e, kPcm, scratch, sizeof scratch);
+            if (n0 != 0) {
+                ok = 0;
+                break;
+            }
+            s.cur_samples += LDAC_RTP_FRAMES;
+        }
+
+        int kbps = a2dp_codec_ldac.step_quality(e, kLadder[i].delta);
+        int query = a2dp_codec_ldac.step_quality(e, 0);
+        if (kbps != kLadder[i].want_kbps || query != kLadder[i].want_kbps) {
+            printf("FAIL: [E] rate %d step %zu: got kbps=%d query=%d, want=%d\n", sample_rate, i, kbps,
+                   query, kLadder[i].want_kbps);
+            ok = 0;
+            break;
+        }
+
+        if (mid_packet) {
+            // The in-flight packet finishes at the previous tier without a short FLASH packet.
+            ok = encode_and_verify_packet(e, &s, cur_len, cur_nfrm);
+        }
+
+        cur_len = kLadder[i].want_len;
+        cur_nfrm = kLadder[i].want_nfrm;
+        for (int p = 0; ok && p < 2; p++) ok = encode_and_verify_packet(e, &s, cur_len, cur_nfrm);
+    }
+
+    a2dp_codec_ldac.destroy(e);
+    return ok;
+}
+
+static void check_step_quality(void) {
+    expect_long("[E] step_quality(NULL, 1) returns -1", a2dp_codec_ldac.step_quality(NULL, 1), -1);
+    expect_long("[E] step_quality(NULL, 0) returns -1", a2dp_codec_ldac.step_quality(NULL, 0), -1);
+
+    a2dp_codec_vtable empty = a2dp_codec_ldac;
+    a2dp_codec bad = {.impl = NULL};
+    expect_long("[E] step_quality with NULL impl returns -1", empty.step_quality(&bad, 1), -1);
+
+    // Boundary and overflow safety (INT_MIN / INT_MAX) plus 44.1 kHz nominal bitrates.
+    a2dp_codec *e48 = a2dp_codec_ldac.create(48000, 1, LDAC_RTP_MIN_MTU);
+    expect_true("[E] step_quality: create(48000, 1) succeeds", e48 != NULL);
+    if (e48) {
+        expect_long("[E] step_quality(0) at 48 kHz SQ returns 660", a2dp_codec_ldac.step_quality(e48, 0), 660);
+        expect_long("[E] step_quality(INT_MIN) clamps to MQ 330 without overflow",
+                    a2dp_codec_ldac.step_quality(e48, INT_MIN), 330);
+        expect_long("[E] step_quality(INT_MAX) clamps to HQ 990 without overflow",
+                    a2dp_codec_ldac.step_quality(e48, INT_MAX), 990);
+        a2dp_codec_ldac.destroy(e48);
+    }
+
+    a2dp_codec *e44 = a2dp_codec_ldac.create(44100, 1, LDAC_RTP_MIN_MTU);
+    expect_true("[E] step_quality: create(44100, 1) succeeds", e44 != NULL);
+    if (e44) {
+        expect_long("[E] 44.1 kHz SQ == 606", a2dp_codec_ldac.step_quality(e44, 0), 606);
+        expect_long("[E] 44.1 kHz HQ == 909", a2dp_codec_ldac.step_quality(e44, 1), 909);
+        expect_long("[E] 44.1 kHz SQ == 606 (down)", a2dp_codec_ldac.step_quality(e44, -1), 606);
+        expect_long("[E] 44.1 kHz Q0 == 452", a2dp_codec_ldac.step_quality(e44, -1), 452);
+        expect_long("[E] 44.1 kHz Q1 == 363", a2dp_codec_ldac.step_quality(e44, -1), 363);
+        expect_long("[E] 44.1 kHz MQ == 303", a2dp_codec_ldac.step_quality(e44, -1), 303);
+        a2dp_codec_ldac.destroy(e44);
+    }
+
+    // 88.2 kHz shares the 44.1 kHz table; start at quality=2 (MQ).
+    a2dp_codec *e88 = a2dp_codec_ldac.create(88200, 2, LDAC_RTP_MIN_MTU);
+    expect_true("[E] step_quality: create(88200, 2) succeeds", e88 != NULL);
+    if (e88) {
+        expect_long("[E] 88.2 kHz quality=2 starts at MQ 303", a2dp_codec_ldac.step_quality(e88, 0), 303);
+        expect_long("[E] 88.2 kHz +1 steps to Q1 363", a2dp_codec_ldac.step_quality(e88, 1), 363);
+        a2dp_codec_ldac.destroy(e88);
+    }
+
+    expect_true("[E] 48000 Hz full ladder on packet boundaries (no FLASH, RTP/len/nfrm exact)",
+                run_ladder_at_rate(48000, 0));
+    expect_true("[E] 48000 Hz full ladder mid-packet deferred to packet boundary",
+                run_ladder_at_rate(48000, 1));
+    expect_true("[E] 96000 Hz full ladder on packet boundaries (no FLASH, RTP/len/nfrm exact)",
+                run_ladder_at_rate(96000, 0));
+    expect_true("[E] 96000 Hz full ladder mid-packet deferred to packet boundary",
+                run_ladder_at_rate(96000, 1));
+}
+
 int main(void) {
     check_identity();
     check_geometry();
     check_matches();
     check_select_config();
     check_create_encode();
+    check_step_quality();
 
     // Self-counting guard: `checks` reflects the assertions that actually ran, including on
     // the early-return paths above, so a regression that skips a whole group trips this.

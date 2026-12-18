@@ -86,7 +86,7 @@ static a2dp_codec *ldac_create(int sample_rate, int quality, int media_mtu) {
 }
 
 static int ldac_encode(a2dp_codec *e, const float *pcm, uint8_t *out, size_t out_cap) {
-    if (!e || !e->impl || !out) return -1;
+    if (!e || !e->impl || !pcm || !out) return -1;
     // ldac_rtp_encode has no length argument of its own (src/codec/ldac_rtp.h:30-33), so
     // the room must be checked before it writes; -1 is the value it returns for its own
     // failures (ldac_rtp.c:68,71).
@@ -98,6 +98,11 @@ static void ldac_destroy(a2dp_codec *e) {
     if (!e) return;
     ldac_rtp_free(ldac_impl(e)); // NULL-safe (ldac_rtp.c:60)
     free(e);
+}
+
+static int ldac_step_quality(a2dp_codec *e, int steps) {
+    if (!e || !e->impl) return -1;
+    return ldac_rtp_step_quality(ldac_impl(e), steps);
 }
 
 const a2dp_codec_vtable a2dp_codec_ldac = {
@@ -116,4 +121,5 @@ const a2dp_codec_vtable a2dp_codec_ldac = {
     .create = ldac_create,
     .encode = ldac_encode,
     .destroy = ldac_destroy,
+    .step_quality = ldac_step_quality,
 };
