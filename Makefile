@@ -438,6 +438,10 @@ $(BUILD)/test_media_tx: tests/test_media_tx.c src/engine/media_tx.h | $(BUILD)
 $(BUILD)/test_avrcp: tests/test_avrcp.c src/bluetooth/avrcp.c src/bluetooth/avrcp.h | $(BUILD)
 	$(CC) $(CFLAGS) $(INCLUDES) tests/test_avrcp.c src/bluetooth/avrcp.c -o $@ $(LDFLAGS)
 
+# Five-step LDAC ABR controller (spec 015 T1, REQ-1). Pure C, zero Foundation/Obj-C, zero heap.
+$(BUILD)/test_ldac_abr: tests/test_ldac_abr.c src/engine/ldac_abr.c src/engine/ldac_abr.h | $(BUILD)
+	$(CC) $(CFLAGS) $(INCLUDES) tests/test_ldac_abr.c src/engine/ldac_abr.c -o $@ $(LDFLAGS)
+
 # The string guard runs before any test binary and on purpose: a message reworded in A2DPLink.m
 # has to fail the target even when every C assertion still passes, because the golden's kErr*
 # literals are a transcription and cannot notice by themselves (REQ-7, added by T1's quality
@@ -488,7 +492,7 @@ $(BUILD)/test_avrcp: tests/test_avrcp.c src/bluetooth/avrcp.c src/bluetooth/avrc
 # no-FFmpeg path is unaffected, and the message names the remedy instead of hiding the bundle.
 test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden $(BUILD)/test_codec_vtable $(BUILD)/test_codec_aptx \
 		$(BUILD)/test_avdtp_advertise $(BUILD)/test_aptx_scale $(BUILD)/test_channel_retry \
-		$(BUILD)/test_engine_pacing $(BUILD)/test_media_tx $(BUILD)/test_avrcp \
+		$(BUILD)/test_engine_pacing $(BUILD)/test_media_tx $(BUILD)/test_avrcp $(BUILD)/test_ldac_abr \
 		$(APP) \
 		scripts/check-golden-strings.sh scripts/check-app-links.sh \
 		src/bluetooth/A2DPLink.m src/engine/BridgeEngine.m app/AppDelegate.m tests/test_codec_golden.c
@@ -510,6 +514,7 @@ endif
 	./$(BUILD)/test_engine_pacing
 	./$(BUILD)/test_media_tx
 	./$(BUILD)/test_avrcp
+	./$(BUILD)/test_ldac_abr
 
 # The FFmpeg-bound aptX suite: the encoder adapter and the round-trip oracle (spec 003 REQ-1,
 # REQ-2, REQ-7). Opt-in on purpose - `test:` above never reaches libavcodec (plan D-C').
@@ -581,7 +586,8 @@ test-asan: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h tests/
 		tests/test_aptx_scale.c src/codec/aptx_scale.h \
 		tests/test_channel_retry.c src/engine/engine_pacing.h \
 		tests/test_engine_pacing.c tests/test_media_tx.c src/engine/media_tx.h \
-		tests/test_avrcp.c src/bluetooth/avrcp.c src/bluetooth/avrcp.h $(LDAC_LIB) | $(BUILD)
+		tests/test_avrcp.c src/bluetooth/avrcp.c src/bluetooth/avrcp.h \
+		tests/test_ldac_abr.c src/engine/ldac_abr.c src/engine/ldac_abr.h $(LDAC_LIB) | $(BUILD)
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
 		tests/test_avdtp.c src/bluetooth/avdtp.c -o $(BUILD)/test_avdtp_asan
 	./$(BUILD)/test_avdtp_asan
@@ -647,6 +653,9 @@ test-asan: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h tests/
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
 		tests/test_avrcp.c src/bluetooth/avrcp.c -o $(BUILD)/test_avrcp_asan
 	./$(BUILD)/test_avrcp_asan
+	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
+		tests/test_ldac_abr.c src/engine/ldac_abr.c -o $(BUILD)/test_ldac_abr_asan
+	./$(BUILD)/test_ldac_abr_asan
 
 install:
 	$(MAKE) CONFIG=release
