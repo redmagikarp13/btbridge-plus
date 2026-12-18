@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Test hooks, compiled in only with `make TEST_HOOKS=1` (all optional):
 //   --autostart <aa:bb:cc:dd:ee:ff>   start streaming to this device at launch
-//   --quality <0|1|2>                 HQ / SQ / MQ for --autostart
+//   --quality <0|1|2|3|auto>          HQ / SQ / MQ / Adaptive(Auto) for --autostart; "3" and
+//                                     "auto" (any case) both mean Adaptive, never intValue's 0=High
 //   --rate <48000|96000>              sample rate for --autostart
 //   --codec <ldac|aptx>               codec for --autostart; overrides the saved choice,
 //                                     exactly as --quality/--rate override theirs
@@ -107,12 +108,20 @@ static NSString *const kRateKey = @"sampleRate";
                        dispatch_get_main_queue(), ^{
                            [NSApp terminate:nil];
                        });
-    NSString *q = [self argument:@"--quality"], *r = [self argument:@"--rate"], *c = [self argument:@"--codec"];
+    NSString *r = [self argument:@"--rate"], *c = [self argument:@"--codec"];
     // --codec wins over the saved choice exactly as --quality and --rate win over theirs; an
     // unavailable name is refused before the engine is called, never substituted (spec 010 REQ-4).
     const a2dp_codec_vtable *codec = [AppDelegate vtableForName:c ?: self.codecName];
     if (!codec) return;
-    [_engine startWithAddress:autostart codec:codec quality:q ? q.intValue : [self quality]
+    int quality = [self quality];
+#if BTBRIDGE_TEST_HOOKS
+    // --quality is parsed, not coerced: an invalid step is refused here — before the engine, before
+    // Bluetooth — and never silently mapped to a default (spec 015 REQ-4, Art. VI). "auto"/"3" reach
+    // the engine as BRIDGE_QUALITY_AUTO rather than intValue's 0 = High.
+    NSString *q = [self argument:@"--quality"];
+    if (q && ![AppDelegate parseQualityArgument:q value:&quality]) return;
+#endif
+    [_engine startWithAddress:autostart codec:codec quality:quality
                    sampleRate:r ? r.intValue : [self sampleRate]];
 }
 
@@ -146,7 +155,12 @@ static NSString *const kRateKey = @"sampleRate";
 }
 
 - (int)quality {
-    return (int)[NSUserDefaults.standardUserDefaults integerForKey:kQualityKey];
+    // Valid range is 0..BRIDGE_QUALITY_AUTO (3 = Adaptive/Auto, spec 015 REQ-4). integerForKey
+    // returns 0 when kQualityKey was never written, so the pre-existing default (0 = High) is
+    // preserved; a value outside the range (e.g. left by another build) also falls back to 0
+    // rather than indexing kQualityNames / the ABR ladder out of bounds.
+    NSInteger q = [NSUserDefaults.standardUserDefaults integerForKey:kQualityKey];
+    return (q >= 0 && q <= BRIDGE_QUALITY_AUTO) ? (int)q : 0;
 }
 
 - (int)sampleRate {
@@ -186,6 +200,33 @@ static NSString *const kRateKey = @"sampleRate";
     NSLog(@"BTBridge: unknown codec \"%@\" (valid: ldac, aptx)", name);
     return NULL;
 }
+
+#if BTBRIDGE_TEST_HOOKS
+// --quality hook (spec 015 REQ-4). Same refuse-before-the-engine discipline as vtableForName
+// above: an unrecognised step is logged with the caller's original text and reported as a failure
+// so autostartIfRequested returns without ever reaching _engine / Bluetooth (Art. VI). "auto"
+// (any case) and "3" both map to BRIDGE_QUALITY_AUTO; [NSString intValue] is deliberately NOT used
+// because [@"auto" intValue] == 0 would silently pick High (990 kbps) instead of Adaptive.
++ (BOOL)parseQualityArgument:(NSString *)arg value:(int *)outQuality {
+    if (outQuality) *outQuality = 0;
+    if (!arg.length) return NO;
+    NSString *key = arg.lowercaseString;
+    if ([key isEqualToString:@"auto"]) {
+        if (outQuality) *outQuality = BRIDGE_QUALITY_AUTO;
+        return YES;
+    }
+    if ([key isEqualToString:@"0"] || [key isEqualToString:@"1"] || [key isEqualToString:@"2"]) {
+        if (outQuality) *outQuality = (int)key.integerValue;
+        return YES;
+    }
+    if ([key isEqualToString:@"3"]) {
+        if (outQuality) *outQuality = BRIDGE_QUALITY_AUTO;
+        return YES;
+    }
+    NSLog(@"BTBridge: unknown quality \"%@\" (valid: 0, 1, 2, 3, auto)", arg);
+    return NO;
+}
+#endif
 
 #pragma mark - Menu
 
@@ -249,7 +290,8 @@ static NSString *const kRateKey = @"sampleRate";
     _aptxNote.enabled = NO;
     _aptxNote.hidden = YES;
     [_qualityMenu addItem:_aptxNote];
-    NSArray *names = @[ @"High (990 kbps)", @"Standard (660 kbps)", @"Connection-first (330 kbps)" ];
+    NSArray *names = @[ @"High (990 kbps)", @"Standard (660 kbps)", @"Connection-first (330 kbps)",
+                        @"Adaptive (Auto)" ];
     for (NSUInteger i = 0; i < names.count; i++) {
         NSMenuItem *q = [[NSMenuItem alloc] initWithTitle:names[i] action:@selector(pickQuality:) keyEquivalent:@""];
         q.target = self;
