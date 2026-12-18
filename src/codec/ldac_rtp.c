@@ -142,6 +142,18 @@ int ldac_rtp_encode(ldac_rtp *e, const float *pcm, uint8_t *out) {
     if (written <= 0) return 0;
     if (written > LDAC_RTP_MAX_PACKET - RTP_HEADER - LDAC_MEDIA_HEADER) return -1; // can't happen per libldac
 
+    // Packet boundary (written > 0): libldac just flushed ptfbuf, so ptfbuf->nfrm_in == 0 and
+    // altering the EQMID here takes ldacBT_api.c:431-434's immediate-update branch. FLASH is
+    // unreachable at this point by arithmetic, not by convention: every ladder step fits whole
+    // frames into the buffer (ldacBT_api.c:232, nfrm_in_pkt = tx_size / frmlen_tx) with
+    // n * frmlen_tx <= 660 < tx_size = 661, so the packet that triggers the flush always ends
+    // with nfrm_in == 0 (ldacBT_api.c:507-517) -- the FLASH branches (ldacBT_api.c:435-461 and
+    // :478-495) only guard a partially filled packet, which never survives this boundary.
+    // Applied BEFORE the header write and the seq/timestamp/pending_frames bump so a -1 here
+    // cannot discard a packet that was already stamped as emitted.
+    if (e->current_tier != e->target_tier) {
+        if (apply_target_tier(e) != 0) return -1;
+    }
     out[0] = 0x80; // RTP version 2
     out[1] = RTP_PAYLOAD_TYPE;
     out[2] = (uint8_t)(e->seq >> 8);
@@ -156,9 +168,5 @@ int ldac_rtp_encode(ldac_rtp *e, const float *pcm, uint8_t *out) {
     e->seq++;
     e->timestamp += e->pending_frames;
     e->pending_frames = 0;
-    // Packet boundary: libldac's ptfbuf->nfrm_in is now 0, so altering EQMID cannot trigger FLASH.
-    if (e->current_tier != e->target_tier) {
-        if (apply_target_tier(e) != 0) return -1;
-    }
     return RTP_HEADER + LDAC_MEDIA_HEADER + written;
 }

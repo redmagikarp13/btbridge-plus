@@ -148,8 +148,10 @@ typedef struct a2dp_codec_vtable {
     // REAL-TIME CONTEXT: called from the pacing loop (constitution Art. VI) — must not
     // allocate, block, log or take a lock.
     // `steps > 0` raises quality, `steps < 0` lowers quality, `steps == 0` queries the current
-    // nominal bitrate without changing tier. Returns the nominal bitrate in kbps (> 0), or -1
-    // on error (NULL instance or invalid state).
+    // target's nominal bitrate without changing the target. The query is not guaranteed
+    // side-effect-free: a step request that was already authorized but deferred mid-packet may
+    // be materialized by the query call itself when it lands on a packet boundary. Returns the
+    // nominal TARGET bitrate in kbps (> 0), or -1 on error (NULL instance or invalid state).
     int (*step_quality)(a2dp_codec *e, int steps);
 } a2dp_codec_vtable;
 

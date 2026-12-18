@@ -114,6 +114,7 @@ static BOOL isBluetoothAddress(NSString *address) {
     _Atomic uint64_t _abrUpgrades;
     _Atomic uint64_t _abrDowngrades;
     _Atomic uint32_t _abrBackoff;
+    _Atomic uint32_t _abrStepFailures;
     AudioDeviceID _builtInDevice;
     double _originalBuiltInRate; // restored on teardown
     float _originalBuiltInVolume;
@@ -185,6 +186,7 @@ static BOOL isBluetoothAddress(NSString *address) {
         atomic_store(&_abrUpgrades, 0);
         atomic_store(&_abrDowngrades, 0);
         atomic_store(&_abrBackoff, 0);
+        atomic_store(&_abrStepFailures, 0);
     }
     return self;
 }
@@ -631,6 +633,9 @@ static void *encoderMain(void *arg) {
     };
     ldac_abr_state abr;
     if (_autoQuality) ldac_abr_init(&abr);
+    // Latched on an unrecoverable step_quality failure (encoder tier unmappable): blocks new
+    // upgrade attempts for the rest of the session while downgrades stay allowed (spec 015 F-2).
+    BOOL abrUpgradeBlocked = NO;
     uint64_t winStartUs = t0Us;
     uint64_t winPacketsBase = 0;
     uint64_t winEagainBase = 0;
@@ -800,6 +805,15 @@ static void *encoderMain(void *arg) {
                     winDropsBase = tx.dropped_late;
                     winMaxStallUs = 0;
                     int delta = ldac_abr_update(&abr, &win);
+                    // The controller moves abr.tier speculatively at update time; a failed
+                    // step below must roll that model back or the controller keeps deciding on
+                    // a tier the encoder does not have. (Upgrades are strictly +1 per spec 015
+                    // REQ-1, so delta == 1 means exactly one tier of index movement.)
+                    if (abrUpgradeBlocked && delta > 0) {
+                        abr.tier += 1;
+                        abr.upgrades--;
+                        delta = 0;
+                    }
                     if (delta != 0) {
                         int kbps = _codec->step_quality(_encoder, delta);
                         if (kbps > 0) {
@@ -810,6 +824,71 @@ static void *encoderMain(void *arg) {
                                                   memory_order_relaxed);
                             atomic_store_explicit(&_abrBackoff, (uint32_t)abr.penalty,
                                                   memory_order_relaxed);
+                        } else {
+                            // step_quality failing here is structurally improbable: ldac_rtp's
+                            // apply_target_tier only returns -1 if libldac's EQMID ladder table
+                            // diverged from ours (src/codec/ldac_rtp.c:100-114). Handle it
+                            // explicitly anyway: never silent, never desynced. RT-safe path:
+                            // atomics + one vtable query only, no NSLog/malloc/dispatch (Art. VI).
+                            atomic_fetch_add_explicit(&_abrStepFailures, 1, memory_order_relaxed);
+                            static const int kLadder48[5] = {990, 660, 492, 396, 330};
+                            static const int kLadder44[5] = {909, 606, 452, 363, 303};
+                            const int *ladder =
+                                (_rate == 44100 || _rate == 88200) ? kLadder44 : kLadder48;
+                            // Query the encoder's authoritative target tier. The failed step was
+                            // rolled back inside ldac_rtp (target_tier = current_tier, so a
+                            // pending in-flight demotion stays demoted), and step_quality(e, 0)
+                            // returns that target's nominal kbps. Uncovered by make test: no
+                            // test hook may exist unless BTBRIDGE_TEST_HOOKS=1 (app/AppDelegate.m
+                            // only); proof is this inspection plus the structural unreachability
+                            // above (spec 015 T3 review F-2).
+                            int now = _codec->step_quality(_encoder, 0);
+                            int synced = -1;
+                            if (now > 0) {
+                                for (int i = 0; i < LDAC_ABR_NUM_TIERS; i++) {
+                                    if (ladder[i] == now) {
+                                        synced = i;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (synced >= 0) {
+                                // Undo the one transition ldac_abr_update counted for the step
+                                // that never reached the encoder, then adopt the real tier.
+                                if (delta > 0) {
+                                    if (abr.upgrades > 0U) abr.upgrades--;
+                                } else {
+                                    if (abr.downgrades > 0U) abr.downgrades--;
+                                }
+                                abr.tier = synced;
+                                abr.clean_streak = 0U;
+                                abr.steady_windows = 0U;
+                                abr.light_pressure_streak = 0U;
+                                abr.last_was_upgrade = 0;
+                                if (now > 0) {
+                                    atomic_store_explicit(&_abrBitrateKbps, now,
+                                                          memory_order_relaxed);
+                                }
+                                atomic_store_explicit(&_abrUpgrades, (uint64_t)abr.upgrades,
+                                                      memory_order_relaxed);
+                                atomic_store_explicit(&_abrDowngrades, (uint64_t)abr.downgrades,
+                                                      memory_order_relaxed);
+                                atomic_store_explicit(&_abrBackoff, (uint32_t)abr.penalty,
+                                                      memory_order_relaxed);
+                            } else {
+                                // Unmappable answer: assume the worst tier so the model never
+                                // plans a step the encoder may already be past. Downgrades from
+                                // the MQ floor are no-ops (audio stays protected); upgrades are
+                                // latched off for the session via abrUpgradeBlocked above.
+                                abr.tier = LDAC_ABR_TIER_MQ;
+                                abr.clean_streak = 0U;
+                                abr.steady_windows = 0U;
+                                abr.light_pressure_streak = 0U;
+                                abr.last_was_upgrade = 0;
+                                abrUpgradeBlocked = YES;
+                                atomic_store_explicit(&_abrBackoff, (uint32_t)abr.penalty,
+                                                      memory_order_relaxed);
+                            }
                         }
                     } else {
                         atomic_store_explicit(&_abrBackoff, (uint32_t)abr.penalty,
@@ -1203,11 +1282,12 @@ static void onAvrcpFrame(void *ctx, const avrcp_msg *msg, const uint8_t *raw, si
     if (!atomic_load_explicit(&_abrActive, memory_order_relaxed)) {
         return @"abr=off";
     }
-    return [NSString stringWithFormat:@"abr=auto(%dk,up=%llu,down=%llu,backoff=%u)",
+    return [NSString stringWithFormat:@"abr=auto(%dk,up=%llu,down=%llu,backoff=%u,fail=%u)",
                                       atomic_load_explicit(&_abrBitrateKbps, memory_order_relaxed),
                                       atomic_load_explicit(&_abrUpgrades, memory_order_relaxed),
                                       atomic_load_explicit(&_abrDowngrades, memory_order_relaxed),
-                                      atomic_load_explicit(&_abrBackoff, memory_order_relaxed)];
+                                      atomic_load_explicit(&_abrBackoff, memory_order_relaxed),
+                                      atomic_load_explicit(&_abrStepFailures, memory_order_relaxed)];
 }
 
 #pragma mark - Stop

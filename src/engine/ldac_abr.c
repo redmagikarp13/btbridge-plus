@@ -3,7 +3,6 @@
 
 #include "ldac_abr.h"
 
-#include <limits.h>
 #include <string.h>
 
 // Per-window classification thresholds over a 500 ms window (Spec 015 D-1).
@@ -61,8 +60,6 @@ const char *ldac_abr_tier_name(int tier) {
 int ldac_abr_update(ldac_abr_state *s, const ldac_abr_window *w) {
     if (!s || !w) return 0;
 
-    sat_inc_u32(&s->window_count);
-
     if (s->warmup_left > 0U) {
         s->warmup_left--;
         sat_inc_u32(&s->steady_windows);
@@ -109,9 +106,16 @@ int ldac_abr_update(ldac_abr_state *s, const ldac_abr_window *w) {
         }
 
         if (s->last_was_upgrade && s->steady_windows < LDAC_ABR_MIN_STEADY_WINDOWS) {
-            s->unstable_ceiling = prev_tier;
+            // Keep the LOWEST failed tier (spec 015 REQ-1.5): a later early failure deeper in
+            // the ladder must not "forget" an earlier HQ failure and reopen the 990<->660 yoyo.
+            if (s->unstable_ceiling == LDAC_ABR_TIER_NONE || prev_tier < s->unstable_ceiling) {
+                s->unstable_ceiling = prev_tier;
+            }
             if (s->penalty < LDAC_ABR_MAX_PENALTY) {
                 s->penalty *= 2;
+                // Unreachable today (doubling stays inside {2, 4, 8} because MAX_PENALTY is a
+                // power of two and every entry is below it); kept as a deliberate safeguard so
+                // raising LDAC_ABR_MAX_PENALTY off a power-of-two ladder cannot overshoot the cap.
                 if (s->penalty > LDAC_ABR_MAX_PENALTY) {
                     s->penalty = LDAC_ABR_MAX_PENALTY;
                 }

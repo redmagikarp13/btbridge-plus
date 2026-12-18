@@ -12,11 +12,11 @@
 //   B. Warmup (6 windows) + post-warmup window 7   = 11
 //   C. Downgrades & severe collapse (-2 / clamp)   = 38
 //   D. Upgrade cadence (12-2*tier) & noise reset   = 27
-//   E. Exponential backoff, ceiling & 40w reset    = 63
-//   F. Guards, neutral reset & non-cumulative      = 48
+//   E. Exponential backoff, ceiling & 40w reset    = 97
+//   F. Guards, neutral reset & non-cumulative      = 70
 //   [meta] self-count                              =  1
-// Total                                            = 227
-#define kExpectedAssertions 227
+// Total                                            = 283
+#define kExpectedAssertions 283
 
 static int checks;
 static int failures;
@@ -348,6 +348,57 @@ static void test_section_e_exponential_backoff(void) {
     expect_eq_i("20th climbs SQ -> HQ", ldac_abr_update(&s, &kCleanWin), 1);
     (void)run_windows(&s, kCleanWin, 40);
     expect_eq_i("40w clean at HQ resets penalty=1", s.penalty, 1);
+
+    // 10) F-1 regression: unstable_ceiling is the LOWEST tier index that failed early, never
+    // overwritten by a later, deeper failure. Scenario: HQ (tier 0) fails fast (ceiling=0,
+    // penalty=2), congestion sinks us to Q0 (tier 2), we climb clean 3->2, then congestion
+    // demotes 2->3 less than 6 steady windows after that upgrade. That early failure at
+    // prev_tier=2 must NOT rewrite the ceiling to 2: doing so "forgets" the HQ failure and
+    // reopens the 990<->660 yoyo the exponential backoff exists to close.
+    ldac_abr_init(&s);
+    run_warmup_clean(&s);
+    expect_eq_i("f1 climb 1->0 (10w)", run_windows(&s, kCleanWin, 10), 1);
+    expect_eq_i("f1 at HQ (0)", s.tier, 0);
+    expect_eq_i("f1 HQ fail downgrades", ldac_abr_update(&s, &cong), -1);
+    expect_eq_i("f1 tier back to 1", s.tier, 1);
+    expect_eq_i("f1 ceiling == 0", s.unstable_ceiling, 0);
+    expect_eq_i("f1 penalty == 2", s.penalty, 2);
+    expect_eq_i("f1 drop 1->2", ldac_abr_update(&s, &cong), -1);
+    expect_eq_i("f1 drop 2->3", ldac_abr_update(&s, &cong), -1);
+    expect_eq_i("f1 at Q1 (3)", s.tier, 3);
+    expect_eq_i("f1 ceiling still 0", s.unstable_ceiling, 0);
+    expect_eq_i("f1 penalty still 2", s.penalty, 2);
+    expect_eq_i("f1 5w holds below tier-3 horizon", run_windows(&s, kCleanWin, 5), 0);
+    expect_eq_i("f1 6th climbs 3->2", ldac_abr_update(&s, &kCleanWin), 1);
+    expect_eq_i("f1 tier == 2", s.tier, 2);
+    // Early failure one tier below the recorded ceiling (downgrade 2->3, steady < 6):
+    // the ceiling must stay the minimum 0, while the penalty still doubles.
+    expect_eq_i("f1 fast fail at Q0 (2->3)", ldac_abr_update(&s, &cong), -1);
+    expect_eq_i("f1 tier == 3", s.tier, 3);
+    expect_eq_i("f1 ceiling stays 0 (min, not overwritten)", s.unstable_ceiling, 0);
+    expect_eq_i("f1 penalty doubled to 4", s.penalty, 4);
+    // With ceiling=0 the recovery climb is unpenalized below the failed HQ tier: 3->2 in the
+    // base 6 windows (a wrongly rewritten ceiling of 2 would demand 6*4=24) and 2->1 in the
+    // base 8 (not 32).
+    expect_eq_i("f1 5w holds", run_windows(&s, kCleanWin, 5), 0);
+    expect_eq_i("f1 6th climbs 3->2 unpenalised", ldac_abr_update(&s, &kCleanWin), 1);
+    expect_eq_i("f1 tier == 2", s.tier, 2);
+    expect_eq_i("f1 7w holds", run_windows(&s, kCleanWin, 7), 0);
+    expect_eq_i("f1 8th climbs 2->1 unpenalised", ldac_abr_update(&s, &kCleanWin), 1);
+    expect_eq_i("f1 tier == 1", s.tier, 1);
+    // Another early failure right after an upgrade: ceiling keeps the minimum 0, penalty 8.
+    expect_eq_i("f1 fast fail 1->2", ldac_abr_update(&s, &cong), -1);
+    expect_eq_i("f1 ceiling still 0", s.unstable_ceiling, 0);
+    expect_eq_i("f1 penalty == 8", s.penalty, 8);
+    expect_eq_i("f1 7w holds", run_windows(&s, kCleanWin, 7), 0);
+    expect_eq_i("f1 8th climbs 2->1", ldac_abr_update(&s, &kCleanWin), 1);
+    expect_eq_i("f1 tier == 1", s.tier, 1);
+    // The SQ -> HQ retry is still governed by the ORIGINAL ceiling 0 with the full penalty:
+    // horizon 10*8 = 80 clean windows (the anti-yoyo guarantee).
+    expect_eq_i("f1 79w holds at SQ (10*8=80)", run_windows(&s, kCleanWin, 79), 0);
+    expect_eq_i("f1 still SQ at 79w", s.tier, 1);
+    expect_eq_i("f1 80th retries SQ -> HQ", ldac_abr_update(&s, &kCleanWin), 1);
+    expect_eq_i("f1 back at HQ (0)", s.tier, 0);
 }
 
 static void test_section_f_guards_and_non_cumulative(void) {
@@ -413,6 +464,55 @@ static void test_section_f_guards_and_non_cumulative(void) {
     expect_eq_i("neutral stall=18000 holds", ldac_abr_update(&s, &neutral_stall), 0);
     expect_eq_i("drop=1 after stall=18000 holds", ldac_abr_update(&s, &drop1), 0);
     expect_eq_i("still SQ after stall=18000 break", s.tier, 1);
+
+    // M-6: is_clean boundaries (spec 015 D-1: eagain <= 2 and stall < 15000 keep a window
+    // clean for the upgrade streak; one more does not, but stays below every downgrade trigger).
+    // eagain == 2 is clean: the 6th window completes the tier-3 climb (base 12-2*3 = 6).
+    ldac_abr_init(&s);
+    run_warmup_clean(&s);
+    (void)ldac_abr_update(&s, &sev); // 1 -> 3 (severe collapse, past the 6 warmup windows)
+    expect_eq_i("clean-bound setup tier == 3", s.tier, 3);
+    expect_eq_i("clean-bound 5w holds", run_windows(&s, kCleanWin, 5), 0);
+    ldac_abr_window ea2 = {31, 2, 0, 4000};
+    expect_eq_i("eagain=2 is clean and upgrades", ldac_abr_update(&s, &ea2), 1);
+    expect_eq_i("eagain=2 reached tier 2", s.tier, 2);
+
+    // eagain == 3 is not clean (below the light-pressure floor, so a hold): it resets the
+    // streak, and the climb then needs the full base of 6 windows again.
+    ldac_abr_init(&s);
+    run_warmup_clean(&s);
+    (void)ldac_abr_update(&s, &sev); // 1 -> 3 (severe collapse, past the 6 warmup windows)
+    expect_eq_i("notclean setup tier == 3", s.tier, 3);
+    expect_eq_i("notclean 5w holds", run_windows(&s, kCleanWin, 5), 0);
+    ldac_abr_window ea3 = {31, 3, 0, 4000};
+    expect_eq_i("eagain=3 not clean holds", ldac_abr_update(&s, &ea3), 0);
+    expect_eq_i("eagain=3 tier stays 3", s.tier, 3);
+    expect_eq_u32("eagain=3 resets clean_streak", s.clean_streak, 0);
+    expect_eq_i("5 clean after reset holds", run_windows(&s, kCleanWin, 5), 0);
+    expect_eq_i("6th clean after reset upgrades", ldac_abr_update(&s, &kCleanWin), 1);
+
+    // stall == 14999 (< 15000) is still clean ...
+    ldac_abr_init(&s);
+    run_warmup_clean(&s);
+    (void)ldac_abr_update(&s, &sev); // 1 -> 3 (severe collapse, past the 6 warmup windows)
+    expect_eq_i("stall-bound setup tier == 3", s.tier, 3);
+    expect_eq_i("stall-bound 5w holds", run_windows(&s, kCleanWin, 5), 0);
+    ldac_abr_window st_lo = {31, 0, 0, 14999};
+    expect_eq_i("stall=14999 is clean and upgrades", ldac_abr_update(&s, &st_lo), 1);
+    expect_eq_i("stall=14999 reached tier 2", s.tier, 2);
+
+    // ... while stall == 15000 is not (boundary is exclusive), resets the streak, and holds.
+    ldac_abr_init(&s);
+    run_warmup_clean(&s);
+    (void)ldac_abr_update(&s, &sev); // 1 -> 3 (severe collapse, past the 6 warmup windows)
+    expect_eq_i("stall-hi setup tier == 3", s.tier, 3);
+    expect_eq_i("stall-hi 5w holds", run_windows(&s, kCleanWin, 5), 0);
+    ldac_abr_window st_hi = {31, 0, 0, 15000};
+    expect_eq_i("stall=15000 not clean holds", ldac_abr_update(&s, &st_hi), 0);
+    expect_eq_i("stall=15000 tier stays 3", s.tier, 3);
+    expect_eq_u32("stall=15000 resets clean_streak", s.clean_streak, 0);
+    expect_eq_i("5 clean after stall reset holds", run_windows(&s, kCleanWin, 5), 0);
+    expect_eq_i("6th clean after stall reset upgrades", ldac_abr_update(&s, &kCleanWin), 1);
 }
 
 int main(void) {

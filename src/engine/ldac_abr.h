@@ -40,7 +40,6 @@ typedef struct ldac_abr_state {
     int unstable_ceiling;           /**< Lowest tier index that failed early, or LDAC_ABR_TIER_NONE. */
     int penalty;                    /**< Exponential backoff multiplier in {1, 2, 4, 8}. */
     int last_was_upgrade;           /**< Non-zero if the active tier was entered via upgrade. */
-    uint32_t window_count;          /**< Total windows processed (saturating). */
     uint32_t warmup_left;           /**< Remaining startup warmup windows (6 -> 0). */
     uint32_t clean_streak;          /**< Consecutive clean windows at current tier (saturating). */
     uint32_t steady_windows;        /**< Non-downgrade windows since last tier change (saturating). */
@@ -75,7 +74,8 @@ int ldac_abr_tier_kbps(int tier, int sample_rate);
 
 /**
  * Return short tier label ("HQ", "SQ", "Q0", "Q1", "MQ") for tier [0..4],
- * or "?" when tier is out of range.
+ * or "?" when tier is out of range. Test/diagnostic use only: the engine and
+ * encodeLoop never call this (spec 015 keeps tier naming out of the RT path).
  */
 const char *ldac_abr_tier_name(int tier);
 
