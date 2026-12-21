@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Test hooks, compiled in only with `make TEST_HOOKS=1` (all optional):
 //   --autostart <aa:bb:cc:dd:ee:ff>   start streaming to this device at launch
-//   --quality <0|1|2|3|auto>          HQ / SQ / MQ / Adaptive(Auto) for --autostart; "3" and
-//                                     "auto" (any case) both mean Adaptive, never intValue's 0=High
+//   --quality <0|1|2|3|auto|4|798|exp> HQ / SQ / MQ / Adaptive(Auto) / Experimental(798 kbps);
+//                                      "3"/"auto" = Adaptive, "4"/"798"/"exp" = Exp 798 kbps
 //   --rate <48000|96000>              sample rate for --autostart
 //   --codec <ldac|aptx>               codec for --autostart; overrides the saved choice,
 //                                     exactly as --quality/--rate override theirs
@@ -155,12 +155,9 @@ static NSString *const kRateKey = @"sampleRate";
 }
 
 - (int)quality {
-    // Valid range is 0..BRIDGE_QUALITY_AUTO (3 = Adaptive/Auto, spec 015 REQ-4). integerForKey
-    // returns 0 when kQualityKey was never written, so the pre-existing default (0 = High) is
-    // preserved; a value outside the range (e.g. left by another build) also falls back to 0
-    // rather than indexing kQualityNames / the ABR ladder out of bounds.
+    // Valid range is 0..BRIDGE_QUALITY_EXP_798 (3 = Adaptive/Auto, 4 = Experimental 798 kbps).
     NSInteger q = [NSUserDefaults.standardUserDefaults integerForKey:kQualityKey];
-    return (q >= 0 && q <= BRIDGE_QUALITY_AUTO) ? (int)q : 0;
+    return (q >= 0 && q <= BRIDGE_QUALITY_EXP_798) ? (int)q : 0;
 }
 
 - (int)sampleRate {
@@ -223,7 +220,11 @@ static NSString *const kRateKey = @"sampleRate";
         if (outQuality) *outQuality = BRIDGE_QUALITY_AUTO;
         return YES;
     }
-    NSLog(@"BTBridge: unknown quality \"%@\" (valid: 0, 1, 2, 3, auto)", arg);
+    if ([key isEqualToString:@"4"] || [key isEqualToString:@"798"] || [key isEqualToString:@"exp"]) {
+        if (outQuality) *outQuality = BRIDGE_QUALITY_EXP_798;
+        return YES;
+    }
+    NSLog(@"BTBridge: unknown quality \"%@\" (valid: 0, 1, 2, 3, auto, 4, 798, exp)", arg);
     return NO;
 }
 #endif
@@ -291,7 +292,7 @@ static NSString *const kRateKey = @"sampleRate";
     _aptxNote.hidden = YES;
     [_qualityMenu addItem:_aptxNote];
     NSArray *names = @[ @"High (990 kbps)", @"Standard (660 kbps)", @"Connection-first (330 kbps)",
-                        @"Adaptive (Auto)" ];
+                        @"Adaptive (Auto)", @"Experimental (798 kbps)" ];
     for (NSUInteger i = 0; i < names.count; i++) {
         NSMenuItem *q = [[NSMenuItem alloc] initWithTitle:names[i] action:@selector(pickQuality:) keyEquivalent:@""];
         q.target = self;

@@ -7,10 +7,16 @@
 #include "ldacBT.h"
 // Undocumented intermediate EQMIDs (Q0 = 492 kbps, Q1 = 396 kbps) from libldac internal table.
 #include "../../third_party/libldac/src/ldacBT_ex.h"
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#include "../../third_party/libldac/src/ldacBT_internal.h"
+#pragma clang diagnostic pop
 
 #define RTP_HEADER 12
 #define LDAC_MEDIA_HEADER 1
 #define RTP_PAYLOAD_TYPE 96
+#define LDAC_EXP_798_FRMLEN_TX 266
+#define LDAC_EXP_798_NFRM 2
 
 enum { LDAC_TIER_MAX = 4 }; // 0=HQ, 1=SQ, 2=Q0, 3=Q1, 4=MQ
 
@@ -20,8 +26,9 @@ struct ldac_rtp {
     uint32_t timestamp;
     uint32_t pending_frames; // PCM frames encoded since the last emitted packet
     int sample_rate;
-    int current_tier; // 0..4 (libldac active/requested tier)
-    int target_tier;  // 0..4 (desired tier; applied when pending_frames == 0)
+    int current_tier;        // 0..4 (libldac active/requested tier)
+    int target_tier;         // 0..4 (desired tier; applied when pending_frames == 0)
+    bool experimental_fixed; // true for non-standard fixed frame sizes (no EQMID stepping)
 };
 
 bool ldac_rtp_config(int sample_rate, uint8_t out[2]) {
@@ -60,12 +67,36 @@ ldac_rtp *ldac_rtp_create(int sample_rate, int quality, int media_mtu) {
     e->h = ldacBT_get_handle();
     static const int eqmids[] = {LDACBT_EQMID_HQ, LDACBT_EQMID_SQ, LDACBT_EQMID_MQ};
     static const int init_tiers[] = {0, 1, 4}; // 0=HQ, 1=SQ, 2=MQ -> tiers 0, 1, 4
-    int q = (quality < 0 || quality > 2) ? 0 : quality;
+    bool exp798 = (quality == LDAC_RTP_QUALITY_EXP_798);
+    int q = (quality < 0 || quality > 2) ? (exp798 ? 1 : 0) : quality;
     int eqmid = eqmids[q];
     if (!e->h || ldacBT_init_handle_encode(e->h, media_mtu, eqmid, LDACBT_CHANNEL_MODE_STEREO, LDACBT_SMPL_FMT_F32,
                                            sample_rate) != 0) {
         ldac_rtp_free(e);
         return NULL;
+    }
+    if (exp798) {
+        // Experimental intermediate bitrate (~798 kbps at 48/96 kHz, 2 frames x 266 B = 545 B RTP,
+        // 187.5 pkt/s). Uses the same 12-subband ldaclib setting as SQ 660 kbps but bypasses
+        // libldac's fixed 2-DH5 EQMID table to stay well below HQ 990's byte-rate ceiling.
+        HANDLE_LDAC_BT h = e->h;
+        int frmlen = LDAC_EXP_798_FRMLEN_TX - LDACBT_FRMHDRBYTES;
+        int fl_per_ch = LDAC_EXP_798_FRMLEN_TX / 2;
+        int nb = 0, gm = 0, gq_l = 0, gq_h = 0, go_l = 0, go_h = 0, abc = 0;
+        if (LDAC_FAILED(ldaclib_get_encode_setting(fl_per_ch, h->sfid, &nb, &gm, &gq_l, &gq_h, &go_l, &go_h, &abc)) ||
+            LDAC_FAILED(ldaclib_set_encode_info(h->hLDAC, nb, gm, gq_l, gq_h, go_l, go_h, abc)) ||
+            LDAC_FAILED(ldaclib_set_encode_frame_length(h->hLDAC, frmlen))) {
+            ldac_rtp_free(e);
+            return NULL;
+        }
+        h->tx.tx_size = LDAC_EXP_798_NFRM * LDAC_EXP_798_FRMLEN_TX;
+        h->frmlen = frmlen;
+        h->frmlen_tx = LDAC_EXP_798_FRMLEN_TX;
+        h->tx.nfrm_in_pkt = LDAC_EXP_798_NFRM;
+        h->tgt_nfrm_in_pkt = LDAC_EXP_798_NFRM;
+        h->tgt_frmlen = frmlen;
+        h->bitrate = (LDAC_EXP_798_FRMLEN_TX * 8 * sample_rate) / LDAC_RTP_FRAMES;
+        e->experimental_fixed = true;
     }
     e->sample_rate = sample_rate;
     e->current_tier = init_tiers[q];
@@ -115,7 +146,7 @@ static int apply_target_tier(ldac_rtp *e) {
 }
 
 int ldac_rtp_step_quality(ldac_rtp *e, int steps) {
-    if (!e || !e->h) return -1;
+    if (!e || !e->h || e->experimental_fixed) return -1;
     int desired;
     if (steps > LDAC_TIER_MAX) {
         desired = 0;

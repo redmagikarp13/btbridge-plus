@@ -62,7 +62,7 @@
 // check_matches 17, check_select_config 53, check_create_encode 8, check_step_quality 21, [meta] 1.
 // The [meta] line below is what proves this number, not this comment: it compares the count
 // that actually ran against the define, and the T2 fix round caught two wrong guesses here.
-#define kExpectedAssertions 116
+#define kExpectedAssertions 122
 
 #define kSentinel 0xa5       // fills every output buffer before a call that may refuse
 #define kLenSentinel 0xa5a5u // fills *out_len before a call that may refuse
@@ -771,6 +771,39 @@ static void check_step_quality(void) {
                 run_ladder_at_rate(96000, 0));
     expect_true("[E] 96000 Hz full ladder mid-packet deferred to packet boundary",
                 run_ladder_at_rate(96000, 1));
+
+    // Experimental fixed 798 kbps (266 B x 2 frames = 545 B RTP at 48 kHz): no EQMID stepping.
+    a2dp_codec *e798 = a2dp_codec_ldac.create(48000, LDAC_RTP_QUALITY_EXP_798, LDAC_RTP_MIN_MTU);
+    expect_true("[E] exp 798 kbps: create(48000, 4) succeeds", e798 != NULL);
+    if (e798) {
+        expect_long("[E] exp 798 kbps: step_quality(0) returns -1", a2dp_codec_ldac.step_quality(e798, 0), -1);
+        expect_long("[E] exp 798 kbps: step_quality(1) returns -1", a2dp_codec_ldac.step_quality(e798, 1), -1);
+        expect_long("[E] exp 798 kbps: step_quality(-1) returns -1", a2dp_codec_ldac.step_quality(e798, -1), -1);
+        uint8_t out[LDAC_RTP_MAX_PACKET];
+        uint16_t prev_seq = 0;
+        uint32_t prev_ts = 0;
+        for (int p = 0; p < 2; p++) {
+            int n = 0;
+            uint32_t samples = 0;
+            for (int c = 0; c < 4 && n == 0; c++) {
+                n = a2dp_codec_ldac.encode(e798, kPcm, out, sizeof out);
+                samples += LDAC_RTP_FRAMES;
+            }
+            int ok = (n == 545 && out[0] == 0x80 && out[1] == 96 &&
+                      (out[12] & 0x0f) == 2 && samples == 2 * LDAC_RTP_FRAMES);
+            uint16_t seq = read_be16(out + 2);
+            uint32_t ts = read_be32(out + 4);
+            if (p > 0) {
+                ok = ok && (seq == (uint16_t)(prev_seq + 1u)) &&
+                     (ts == (uint32_t)(prev_ts + 2 * LDAC_RTP_FRAMES));
+            }
+            prev_seq = seq;
+            prev_ts = ts;
+            expect_true(p == 0 ? "[E] exp 798 kbps: packet 1 is 545 B / 2 frames"
+                               : "[E] exp 798 kbps: packet 2 is 545 B / 2 frames (seq+ts exact)", ok);
+        }
+        a2dp_codec_ldac.destroy(e798);
+    }
 }
 
 int main(void) {

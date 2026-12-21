@@ -23,7 +23,9 @@
 #include "media_tx.h"
 #include "pcm_ring.h"
 
-static NSString *const kQualityNames[] = {@"HQ 990 kbps", @"SQ 660 kbps", @"MQ 330 kbps"};
+static NSString *const kQualityNames[] = {
+    @"HQ 990 kbps", @"SQ 660 kbps", @"MQ 330 kbps", @"Auto", @"Exp 798 kbps",
+};
 
 // Written before the engine changes anything and cleared after a clean teardown. If
 // it's still there at launch, the last run crashed or was killed mid-stream.
@@ -228,6 +230,9 @@ static BOOL isBluetoothAddress(NSString *address) {
         if (quality == BRIDGE_QUALITY_AUTO && codec && codec->step_quality != NULL) {
             self->_autoQuality = YES;
             self->_quality = 1; // SQ initial tier
+        } else if (quality == BRIDGE_QUALITY_EXP_798 && codec && codec->step_quality != NULL) {
+            self->_autoQuality = NO;
+            self->_quality = BRIDGE_QUALITY_EXP_798;
         } else {
             self->_autoQuality = NO;
             self->_quality = (quality >= 0 && quality <= 2) ? quality : 0;

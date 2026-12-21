@@ -10,10 +10,14 @@
 
 typedef struct ldac_rtp ldac_rtp;
 
-// Quality: 0 = HQ (990/909 kbps), 1 = SQ (660/606), 2 = MQ (330/303).
+// Quality: 0 = HQ (990/909 kbps), 1 = SQ (660/606), 2 = MQ (330/303),
+// 4 = LDAC_RTP_QUALITY_EXP_798 (experimental 266 B x 2 frames = 545 B RTP, 798 kbps at 48/96 kHz).
+// (3 is reserved by BridgeEngine for BRIDGE_QUALITY_AUTO.)
 // sample_rate: 44100, 48000, 88200 or 96000. Input is interleaved stereo float32.
 // Returns NULL for an unsupported rate, an MTU below LDAC_RTP_MIN_MTU, or if libldac
 // can't be initialised.
+#define LDAC_RTP_QUALITY_EXP_798 4
+
 ldac_rtp *ldac_rtp_create(int sample_rate, int quality, int media_mtu);
 void ldac_rtp_free(ldac_rtp *e);
 
