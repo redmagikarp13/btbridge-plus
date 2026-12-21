@@ -18,6 +18,7 @@
 #define LDAC_ABR_WARMUP_WINDOWS 6U
 #define LDAC_ABR_MIN_STEADY_WINDOWS 6U
 #define LDAC_ABR_MAX_PENALTY 8
+#define LDAC_ABR_MAX_HQ_FAILS 3
 #define LDAC_ABR_PENALTY_RESET_WINDOWS 40U
 
 /**
@@ -40,6 +41,8 @@ typedef struct ldac_abr_state {
     int unstable_ceiling;           /**< Lowest tier index that failed early, or LDAC_ABR_TIER_NONE. */
     int penalty;                    /**< Exponential backoff multiplier in {1, 2, 4, 8}. */
     int last_was_upgrade;           /**< Non-zero if the active tier was entered via upgrade. */
+    int hq_fails;                   /**< Consecutive early failures at HQ (0..LDAC_ABR_MAX_HQ_FAILS). */
+    int blocked_tier;               /**< Session soft-cap tier (e.g. HQ), or LDAC_ABR_TIER_NONE. */
     uint32_t warmup_left;           /**< Remaining startup warmup windows (6 -> 0). */
     uint32_t clean_streak;          /**< Consecutive clean windows at current tier (saturating). */
     uint32_t steady_windows;        /**< Non-downgrade windows since last tier change (saturating). */

@@ -8,15 +8,15 @@
 #include "ldac_abr.h"
 
 // Total assertions main() must execute, counting [meta]:
-//   A. Ladder rates & init                         = 39
+//   A. Ladder rates & init                         = 41
 //   B. Warmup (6 windows) + post-warmup window 7   = 11
 //   C. Downgrades & severe collapse (-2 / clamp)   = 38
 //   D. Upgrade cadence (12-2*tier) & noise reset   = 27
-//   E. Exponential backoff, ceiling & 40w reset    = 97
+//   E. Exponential backoff, ceiling, HQ cap & 40w  = 108
 //   F. Guards, neutral reset & non-cumulative      = 70
 //   [meta] self-count                              =  1
-// Total                                            = 283
-#define kExpectedAssertions 283
+// Total                                            = 296
+#define kExpectedAssertions 296
 
 static int checks;
 static int failures;
@@ -100,6 +100,8 @@ static void test_section_a_rates_and_init(void) {
     expect_eq_u32("init downgrades == 0", s.downgrades, 0);
     expect_eq_u32("init warmup == 6", s.warmup_left, 6);
     expect_eq_i("init unstable_ceiling == NONE", s.unstable_ceiling, LDAC_ABR_TIER_NONE);
+    expect_eq_i("init hq_fails == 0", s.hq_fails, 0);
+    expect_eq_i("init blocked_tier == NONE", s.blocked_tier, LDAC_ABR_TIER_NONE);
 }
 
 static void test_section_b_warmup(void) {
@@ -262,21 +264,20 @@ static void test_section_e_exponential_backoff(void) {
     expect_eq_i("quick fail in HQ -> penalty=4", ldac_abr_update(&s, &cong), -1);
     expect_eq_i("penalty == 4", s.penalty, 4);
 
-    // 3) Need 10*4 = 40 clean windows to retry 660 -> 990.
+    // 3) Need 10*4 = 40 clean windows to retry 660 -> 990; 3rd early HQ failure sets session soft-cap.
     expect_eq_i("39w holds at SQ (p=4)", run_windows(&s, kCleanWin, 39), 0);
     expect_eq_i("still SQ at 39w", s.tier, 1);
     expect_eq_i("40th upgrades to HQ", ldac_abr_update(&s, &kCleanWin), 1);
     expect_eq_i("quick fail in HQ -> penalty=8", ldac_abr_update(&s, &cong), -1);
     expect_eq_i("penalty == 8", s.penalty, 8);
+    expect_eq_i("hq_fails == 3", s.hq_fails, 3);
+    expect_eq_i("blocked_tier == HQ (0)", s.blocked_tier, LDAC_ABR_TIER_HQ);
 
-    // 4) Need 10*8 = 80 clean windows to retry 660 -> 990; cap stays at 8.
-    expect_eq_i("79w holds at SQ (p=8)", run_windows(&s, kCleanWin, 79), 0);
-    expect_eq_i("still SQ at 79w", s.tier, 1);
-    expect_eq_i("80th upgrades to HQ", ldac_abr_update(&s, &kCleanWin), 1);
-    expect_eq_i("quick fail in HQ caps penalty at 8", ldac_abr_update(&s, &cong), -1);
-    expect_eq_i("penalty capped at 8", s.penalty, 8);
+    // 4) Once HQ is soft-capped, even 100 clean windows at SQ never retry HQ.
+    expect_eq_i("100w clean at SQ stays capped", run_windows(&s, kCleanWin, 100), 0);
+    expect_eq_i("still SQ after 100w clean", s.tier, 1);
 
-    // 5) Drop to MQ (4): recovering 330 -> 396 -> 492 -> 660 below unstable_ceiling=0 uses base horizons (4,6,8).
+    // 5) Drop to MQ (4): recovering 330 -> 396 -> 492 -> 660 below blocked_tier=0 uses base horizons (4,6,8).
     expect_eq_i("drop 1->2", ldac_abr_update(&s, &cong), -1);
     expect_eq_i("drop 2->3", ldac_abr_update(&s, &cong), -1);
     expect_eq_i("drop 3->4", ldac_abr_update(&s, &cong), -1);
@@ -292,13 +293,27 @@ static void test_section_e_exponential_backoff(void) {
     expect_eq_i("tier == 1", s.tier, 1);
     expect_eq_i("penalty still 8 at SQ", s.penalty, 8);
 
-    // 6) Climb 660 -> 990 (80w), then 40 clean windows at HQ resets penalty to 1.
-    expect_eq_i("660 -> 990 in 80w", run_windows(&s, kCleanWin, 80), 1);
-    expect_eq_i("at HQ (0)", s.tier, 0);
+    // 6) Even 100 clean windows after recovering to SQ keep HQ soft-capped.
+    expect_eq_i("100w after recovery stay at SQ", run_windows(&s, kCleanWin, 100), 0);
+    expect_eq_i("still at SQ (1)", s.tier, 1);
+    expect_eq_i("blocked_tier remains HQ (0)", s.blocked_tier, LDAC_ABR_TIER_HQ);
+    expect_eq_i("penalty stays 8 (not reset at SQ)", s.penalty, 8);
+
+    // 6b) With only 2 early HQ failures, HQ is still retried and 40 clean windows at HQ reset penalty+hq_fails.
+    ldac_abr_init(&s);
+    run_warmup_clean(&s);
+    expect_eq_i("reset2 climb 1->0 (10w)", run_windows(&s, kCleanWin, 10), 1);
+    expect_eq_i("reset2 fail #1", ldac_abr_update(&s, &cong), -1);
+    expect_eq_i("reset2 climb 1->0 (20w)", run_windows(&s, kCleanWin, 20), 1);
+    expect_eq_i("reset2 fail #2", ldac_abr_update(&s, &cong), -1);
+    expect_eq_i("reset2 hq_fails == 2", s.hq_fails, 2);
+    expect_eq_i("reset2 blocked_tier still NONE", s.blocked_tier, LDAC_ABR_TIER_NONE);
+    expect_eq_i("reset2 climb 1->0 (40w)", run_windows(&s, kCleanWin, 40), 1);
     (void)run_windows(&s, kCleanWin, 39);
-    expect_eq_i("39w clean at HQ keeps penalty=8", s.penalty, 8);
+    expect_eq_i("39w clean at HQ keeps penalty=4", s.penalty, 4);
     (void)ldac_abr_update(&s, &kCleanWin);
     expect_eq_i("40w clean at HQ resets penalty=1", s.penalty, 1);
+    expect_eq_i("40w clean at HQ resets hq_fails=0", s.hq_fails, 0);
     expect_eq_i("unstable_ceiling reset to NONE", s.unstable_ceiling, LDAC_ABR_TIER_NONE);
 
     // 7) Downgrade with steady_windows >= 6 does NOT trigger penalty (boundary at 6).
@@ -386,10 +401,13 @@ static void test_section_e_exponential_backoff(void) {
     expect_eq_i("f1 7w holds", run_windows(&s, kCleanWin, 7), 0);
     expect_eq_i("f1 8th climbs 2->1 unpenalised", ldac_abr_update(&s, &kCleanWin), 1);
     expect_eq_i("f1 tier == 1", s.tier, 1);
-    // Another early failure right after an upgrade: ceiling keeps the minimum 0, penalty 8.
+    // Another early failure right after an upgrade at SQ: ceiling keeps 0, penalty 8,
+    // and hq_fails MUST stay 1 (only HQ failures increment hq_fails).
     expect_eq_i("f1 fast fail 1->2", ldac_abr_update(&s, &cong), -1);
     expect_eq_i("f1 ceiling still 0", s.unstable_ceiling, 0);
     expect_eq_i("f1 penalty == 8", s.penalty, 8);
+    expect_eq_i("f1 hq_fails still 1", s.hq_fails, 1);
+    expect_eq_i("f1 blocked_tier still NONE", s.blocked_tier, LDAC_ABR_TIER_NONE);
     expect_eq_i("f1 7w holds", run_windows(&s, kCleanWin, 7), 0);
     expect_eq_i("f1 8th climbs 2->1", ldac_abr_update(&s, &kCleanWin), 1);
     expect_eq_i("f1 tier == 1", s.tier, 1);

@@ -38,6 +38,7 @@ void ldac_abr_init(ldac_abr_state *s) {
     s->tier = LDAC_ABR_TIER_SQ;
     s->unstable_ceiling = LDAC_ABR_TIER_NONE;
     s->penalty = 1;
+    s->blocked_tier = LDAC_ABR_TIER_NONE;
     s->warmup_left = LDAC_ABR_WARMUP_WINDOWS;
 }
 
@@ -120,6 +121,12 @@ int ldac_abr_update(ldac_abr_state *s, const ldac_abr_window *w) {
                     s->penalty = LDAC_ABR_MAX_PENALTY;
                 }
             }
+            if (prev_tier == LDAC_ABR_TIER_HQ) {
+                if (s->hq_fails < LDAC_ABR_MAX_HQ_FAILS) s->hq_fails++;
+                if (s->hq_fails >= LDAC_ABR_MAX_HQ_FAILS) {
+                    s->blocked_tier = LDAC_ABR_TIER_HQ;
+                }
+            }
         }
 
         s->tier = next_tier;
@@ -148,10 +155,12 @@ int ldac_abr_update(ldac_abr_state *s, const ldac_abr_window *w) {
         s->tier <= s->unstable_ceiling &&
         s->clean_streak >= LDAC_ABR_PENALTY_RESET_WINDOWS) {
         s->penalty = 1;
+        s->hq_fails = 0;
         s->unstable_ceiling = LDAC_ABR_TIER_NONE;
     }
 
-    if (s->tier > LDAC_ABR_TIER_HQ) {
+    if (s->tier > LDAC_ABR_TIER_HQ &&
+        (s->blocked_tier == LDAC_ABR_TIER_NONE || (s->tier - 1) > s->blocked_tier)) {
         uint32_t base = LDAC_ABR_UPGRADE_BASE_WINDOWS -
                         LDAC_ABR_UPGRADE_TIER_STEP * (uint32_t)s->tier;
         uint32_t mult = 1U;
