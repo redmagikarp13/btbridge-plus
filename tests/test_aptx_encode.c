@@ -41,13 +41,13 @@
 //     window inside our allocation - which is the same fact, stated in terms libavutil cannot
 //     change under us.
 //
-// Assertion inventory (kExpectedAssertions 12): identity (1), step_quality NULL (2), the two
-// geometry groups (3,4), matches() over four endpoints (5), create at the two profile rates (6),
-// create refused at a rate outside them (7), destroy(NULL) (8), the capacity gate (9), the 200
-// call geometry (10), the no-allocation structural pin (11) and the round-trip oracle (12). Four
-// numbers are printed: the payload count, the SNR, the DC offset and the impulse group delay. The
-// [meta] guard at the end of main() is not counted; as in tests/test_codec_aptx.c it only proves
-// those 12 ran.
+// Assertion inventory (kExpectedAssertions 13): identity (1), step_quality NULL (2), the two
+// geometry groups (3,4), the split min_caps_info_len refusal (5), matches() over four endpoints
+// (6), create at the two profile rates (7), create refused at a rate outside them (8),
+// destroy(NULL) (9), the capacity gate (10), the 200 call geometry (11), the no-allocation
+// structural pin (12) and the round-trip oracle (13). Four numbers are printed: the payload count,
+// the SNR, the DC offset and the impulse group delay. The [meta] guard at the end of main() is
+// not counted; as in tests/test_codec_aptx.c it only proves those 13 ran.
 
 #include <math.h>
 #include <stdint.h>
@@ -64,7 +64,7 @@
 
 // Total assertions main() must execute. Breakdown in the header comment above; the [meta] guard
 // below is what proves this number, not this comment.
-#define kExpectedAssertions 12
+#define kExpectedAssertions 13
 
 #define kSentinel 0x5c // fills every output buffer before a call that must not write
 
@@ -345,6 +345,21 @@ static void check_identity(void) {
                 "min_media_mtu == max_packet",
                 vt->max_packet == kExpectedMaxPacket &&
                     vt->min_media_mtu == vt->max_packet);
+
+    // Split min_caps_info_len gate: exercises the A2DP_REFUSE_CAPS_TOO_SHORT branch in
+    // aptx_select_config when the sink advertises fewer bytes than min_caps_info_len.
+    a2dp_codec_vtable splitVt = *vt;
+    splitVt.min_caps_info_len = 2;
+    splitVt.max_config_len = 1;
+    uint8_t split_sentinel[A2DP_CODEC_MAX_CONFIG];
+    memset(cfg, 0x5a, sizeof cfg);
+    memset(split_sentinel, 0x5a, sizeof split_sentinel);
+    cfg_len = 99;
+    why = A2DP_REFUSE_NONE;
+    int split_ret = splitVt.select_config(&splitVt, &sink, 48000, cfg, sizeof cfg, &cfg_len, &why);
+    expect_true("[E] select_config refuses short sink caps against min_caps_info_len without writing",
+                !split_ret && why == A2DP_REFUSE_CAPS_TOO_SHORT && cfg_len == 99 &&
+                    memcmp(cfg, split_sentinel, sizeof cfg) == 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -657,8 +672,8 @@ int main(void) {
     check_oracle();
 
     // Self-counting guard, the shape tests/test_codec_aptx.c and tests/test_aptx_scale.c use: the
-    // guard does not count itself, so the number printed is the 12 checks this file makes about the
-    // adapter and not 13.
+    // guard does not count itself, so the number printed is the 13 checks this file makes about the
+    // adapter and not 14.
     if (checks != kExpectedAssertions) {
         printf("FAIL: [meta] assertions executed %d != kExpectedAssertions %d\n", checks,
                kExpectedAssertions);

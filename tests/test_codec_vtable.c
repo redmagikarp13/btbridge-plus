@@ -59,10 +59,10 @@
 
 // Total assertions main() must execute, counting the self-check itself. Breakdown, so a
 // future edit knows what it is changing: check_identity 8, check_geometry 13,
-// check_matches 17, check_select_config 53, check_create_encode 8, check_step_quality 21, [meta] 1.
+// check_matches 17, check_select_config 57, check_create_encode 8, check_step_quality 21, [meta] 1.
 // The [meta] line below is what proves this number, not this comment: it compares the count
 // that actually ran against the define, and the T2 fix round caught two wrong guesses here.
-#define kExpectedAssertions 127
+#define kExpectedAssertions 131
 
 #define kSentinel 0xa5       // fills every output buffer before a call that may refuse
 #define kLenSentinel 0xa5a5u // fills *out_len before a call that may refuse
@@ -474,6 +474,21 @@ static void check_select_config(void) {
                 asBig.select_config(&asBig, &caps, 48000, out, 8, &len, &why), 0);
     expect_long("[E] ...and that refusal is named CAPS_TOO_SHORT, not BUFFER_SMALL", why,
                 A2DP_REFUSE_CAPS_TOO_SHORT);
+
+    // Split fields: max_config_len stays 2 while min_caps_info_len is 3. Distinguishes
+    // a2dp_codec_min_caps_len(self) from self->max_config_len inside ldac_select_config.
+    a2dp_codec_vtable splitCfg = a2dp_codec_ldac;
+    splitCfg.max_config_len = 2;
+    splitCfg.min_caps_info_len = 3;
+    memset(out, kSentinel, sizeof out);
+    memcpy(before, out, sizeof before);
+    len = kLenSentinel;
+    why = A2DP_REFUSE_NONE;
+    expect_long("[E] splitCfg (max_config_len 2, min_caps_info_len 3): info_len 2 refuses",
+                splitCfg.select_config(&splitCfg, &caps, 48000, out, 8, &len, &why), 0);
+    expect_long("[E] splitCfg refusal is named CAPS_TOO_SHORT", why, A2DP_REFUSE_CAPS_TOO_SHORT);
+    expect_true("[E] splitCfg refusal wrote no configuration bytes", memcmp(out, before, sizeof out) == 0);
+    expect_long("[E] splitCfg refusal left *out_len untouched", (long)len, (long)kLenSentinel);
 
     // The direction that actually overflows: a vtable declaring a SHORTER element than LDAC
     // writes. Gating on self->max_config_len alone says "1 byte is room enough", and the store

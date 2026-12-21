@@ -90,6 +90,8 @@ typedef struct a2dp_codec_vtable {
     // Minimum codec information bytes required from the sink's capability element during
     // endpoint scanning and select_config. Zero falls back to max_config_len (see
     // a2dp_codec_min_caps_len) for compatibility with vtables that omit this field.
+    // Must stay <= sizeof ((a2dp_codec_caps *)0)->info (40); a larger value causes every
+    // endpoint to be skipped silently in the scan because avdtp_parse_codec clamps info_len.
     size_t min_caps_info_len;
 
     // --- operations ------------------------------------------------------

@@ -46,7 +46,7 @@ static bool ldac_select_config(const a2dp_codec_vtable *self, const a2dp_codec_c
         // The caller's own buffer first (a2dp_codec.h, select_config): the caller's mistake is
         // reported before the sink's, and the test pins that order.
         reason = A2DP_REFUSE_BUFFER_SMALL;
-    } else if (caps->info_len < a2dp_codec_min_caps_len(self)) {
+    } else if (caps->info_len < LDAC_MAX_CONFIG_LEN || caps->info_len < a2dp_codec_min_caps_len(self)) {
         // The endpoint scan screens this too (A2DPLink.m:152, a `continue` with no message);
         // restating it keeps the adapter safe when called on a caps that never went through
         // that loop.

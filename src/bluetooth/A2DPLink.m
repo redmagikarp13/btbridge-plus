@@ -106,8 +106,8 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
     // TODO(spec 005): these are the link's copy of knowledge that belongs to the vtable.
     // a2dp_codec_vtable has select_config - what this codec can do against one sink's advertisement at
     // one rate - and no field for what it can do at all, so the codec that works today keeps its
-    // numbers here rather than behind the contract. a2dp_codec.h:89-93 already notes the field split
-    // for the same reason; moving the advertisement there is a contract change, outside this task.
+    // numbers here rather than behind the contract. Moving the advertisement there is a contract
+    // change, outside this task.
     const a2dp_codec_vtable *_codec;
     uint8_t _advInfo[A2DP_CODEC_MAX_CONFIG];
     size_t _advInfoLen;
