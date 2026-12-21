@@ -172,3 +172,15 @@ static inline size_t a2dp_codec_min_caps_len(const a2dp_codec_vtable *vt) {
     if (!vt) return 0;
     return vt->min_caps_info_len ? vt->min_caps_info_len : vt->max_config_len;
 }
+
+// Fixed-capacity registry for externally supplied codec vtables. Zero dynamic allocation:
+// callers register static vtables at startup, and lookups fall back cleanly when empty.
+#define A2DP_CODEC_REGISTRY_MAX 8
+
+bool a2dp_codec_register(const a2dp_codec_vtable *codec);
+void a2dp_codec_registry_reset(void);
+size_t a2dp_codec_registered_count(void);
+const a2dp_codec_vtable *a2dp_codec_registered_at(size_t index);
+const a2dp_codec_vtable *a2dp_codec_find_caps(const a2dp_codec_caps *caps);
+const a2dp_codec_vtable *a2dp_codec_find_by_name(const char *name);
+const char *a2dp_codec_display_name(const a2dp_codec_caps *caps);

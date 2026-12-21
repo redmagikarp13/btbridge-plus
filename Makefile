@@ -319,8 +319,8 @@ $(APTX_APP): $(APP_SRCS) app/Info.plist $(BLUETOOTH) $(AUDIO) $(CODEC) $(ENGINE)
 # Developer tools.
 tools: $(BUILD)/caps $(BUILD)/tone $(BUILD)/reconnect
 
-$(BUILD)/caps: tools/caps.m src/bluetooth/ClassicSession.m src/bluetooth/avdtp.c $(HEADERS) | $(BUILD)
-	$(CC) $(OBJCFLAGS) $(INCLUDES) tools/caps.m src/bluetooth/ClassicSession.m src/bluetooth/avdtp.c \
+$(BUILD)/caps: tools/caps.m src/bluetooth/ClassicSession.m src/bluetooth/avdtp.c src/codec/a2dp_codec.c $(HEADERS) | $(BUILD)
+	$(CC) $(OBJCFLAGS) $(INCLUDES) tools/caps.m src/bluetooth/ClassicSession.m src/bluetooth/avdtp.c src/codec/a2dp_codec.c \
 		-o $@ $(LDFLAGS) $(FRAMEWORKS)
 	$(STRIP) $@
 

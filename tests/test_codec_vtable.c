@@ -59,10 +59,11 @@
 
 // Total assertions main() must execute, counting the self-check itself. Breakdown, so a
 // future edit knows what it is changing: check_identity 8, check_geometry 13,
-// check_matches 17, check_select_config 57, check_create_encode 8, check_step_quality 21, [meta] 1.
+// check_matches 17, check_select_config 57, check_create_encode 8, check_step_quality 21,
+// check_registry 60, [meta] 1.
 // The [meta] line below is what proves this number, not this comment: it compares the count
 // that actually ran against the define, and the T2 fix round caught two wrong guesses here.
-#define kExpectedAssertions 131
+#define kExpectedAssertions 191
 
 #define kSentinel 0xa5       // fills every output buffer before a call that may refuse
 #define kLenSentinel 0xa5a5u // fills *out_len before a call that may refuse
@@ -836,6 +837,142 @@ static void check_step_quality(void) {
     }
 }
 
+static void check_registry(void) {
+    static const uint32_t kFakeVendorId = 0x12345678u;
+    static const uint16_t kFakeCodecId = 0x9abcu;
+    static const uint16_t kFakeOtherCodecId = 0x9abdu;
+    static const uint8_t kFakeInfo[4] = {0x11, 0x22, 0x33, 0x44};
+    static const uint8_t kSbcInfo[4] = {0x11, 0x0a, 0x15, 0x09};
+    static const uint8_t kAacInfo[6] = {0x80, 0x01, 0x84, 0x80, 0x00, 0x00};
+
+    a2dp_codec_vtable fake = {
+        .name = "Fake Codec",
+        .codec_type = A2DP_CODEC_VENDOR,
+        .vendor_id = kFakeVendorId,
+        .vendor_codec_id = kFakeCodecId,
+        .frames_per_call = 64,
+        .min_media_mtu = 256,
+        .max_packet = 256,
+        .max_config_len = sizeof kFakeInfo,
+        .min_caps_info_len = sizeof kFakeInfo,
+        .matches = a2dp_codec_match_ids,
+    };
+    a2dp_codec_vtable noMatch = fake;
+    noMatch.matches = NULL;
+    a2dp_codec_vtable fakeDup = fake;
+
+    a2dp_codec_registry_reset();
+    expect_long("[E] registry reset clears count", (long)a2dp_codec_registered_count(), 0);
+    expect_long("[E] register(NULL) refuses", a2dp_codec_register(NULL), 0);
+    expect_long("[E] register(matches == NULL) refuses", a2dp_codec_register(&noMatch), 0);
+    expect_long("[E] rejected registrations leave count at 0", (long)a2dp_codec_registered_count(), 0);
+
+    expect_true("[E] register(Fake Codec) succeeds", a2dp_codec_register(&fake));
+    expect_long("[E] registered count is 1", (long)a2dp_codec_registered_count(), 1);
+    expect_true("[E] registered_at(0) == &fake", a2dp_codec_registered_at(0) == &fake);
+    expect_true("[E] registered_at(1) == NULL", a2dp_codec_registered_at(1) == NULL);
+
+    expect_true("[E] re-registering same pointer is idempotent", a2dp_codec_register(&fake));
+    expect_long("[E] count remains 1 after same-pointer re-register", (long)a2dp_codec_registered_count(), 1);
+    expect_long("[E] distinct pointer with duplicate identity is refused", a2dp_codec_register(&fakeDup), 0);
+    expect_long("[E] count remains 1 after duplicate identity refusal", (long)a2dp_codec_registered_count(), 1);
+
+    uint8_t buf[64];
+    a2dp_codec_caps fakeCaps, fakeOtherCaps, ldac, sbc, aac;
+    static const uint8_t kSinkCapsLdac[] = {AVDTP_SINK_CAPS_LDAC_BYTES};
+
+    size_t n = build_caps(buf, sizeof buf, A2DP_CODEC_VENDOR, kFakeVendorId, kFakeCodecId,
+                          kFakeInfo, sizeof kFakeInfo);
+    expect_true("[E] synthetic fake caps parse", avdtp_parse_codec(buf, n, &fakeCaps));
+    n = build_caps(buf, sizeof buf, A2DP_CODEC_VENDOR, kFakeVendorId, kFakeOtherCodecId,
+                   kFakeInfo, sizeof kFakeInfo);
+    expect_true("[E] synthetic same-vendor/other-codec caps parse", avdtp_parse_codec(buf, n, &fakeOtherCaps));
+    expect_true("[E] LDAC fixture parses for registry checks",
+                avdtp_parse_codec(kSinkCapsLdac + 2, sizeof kSinkCapsLdac - 2, &ldac));
+    n = build_caps(buf, sizeof buf, A2DP_CODEC_SBC, 0, 0, kSbcInfo, sizeof kSbcInfo);
+    expect_true("[E] synthetic SBC caps parse", avdtp_parse_codec(buf, n, &sbc));
+    n = build_caps(buf, sizeof buf, A2DP_CODEC_AAC, 0, 0, kAacInfo, sizeof kAacInfo);
+    expect_true("[E] synthetic AAC caps parse", avdtp_parse_codec(buf, n, &aac));
+
+    expect_true("[E] find_caps matches registered 0x12345678/0x9abc",
+                a2dp_codec_find_caps(&fakeCaps) == &fake);
+    expect_true("[E] find_caps refuses same vendor with codec 0x9abd",
+                a2dp_codec_find_caps(&fakeOtherCaps) == NULL);
+    expect_true("[E] find_caps refuses unregistered LDAC", a2dp_codec_find_caps(&ldac) == NULL);
+    expect_true("[E] find_caps refuses unregistered SBC", a2dp_codec_find_caps(&sbc) == NULL);
+    expect_true("[E] find_caps refuses unregistered AAC", a2dp_codec_find_caps(&aac) == NULL);
+    expect_true("[E] find_caps refuses NULL", a2dp_codec_find_caps(NULL) == NULL);
+
+    expect_str("[E] display_name returns registered name", a2dp_codec_display_name(&fakeCaps), "Fake Codec");
+    expect_str("[E] display_name falls back to LDAC", a2dp_codec_display_name(&ldac), "LDAC");
+    expect_str("[E] display_name falls back to vendor", a2dp_codec_display_name(&fakeOtherCaps), "vendor");
+    expect_str("[E] display_name falls back to SBC", a2dp_codec_display_name(&sbc), "SBC");
+    expect_str("[E] display_name returns other for NULL", a2dp_codec_display_name(NULL), "other");
+
+    expect_true("[E] find_by_name matches exact name", a2dp_codec_find_by_name("Fake Codec") == &fake);
+    expect_true("[E] find_by_name matches hyphenated lowercase", a2dp_codec_find_by_name("fake-codec") == &fake);
+    expect_true("[E] find_by_name matches underscored uppercase", a2dp_codec_find_by_name("FAKE_CODEC") == &fake);
+    expect_true("[E] find_by_name refuses unknown", a2dp_codec_find_by_name("unknown") == NULL);
+    expect_true("[E] find_by_name refuses empty string", a2dp_codec_find_by_name("") == NULL);
+    expect_true("[E] find_by_name refuses NULL", a2dp_codec_find_by_name(NULL) == NULL);
+
+    const a2dp_codec_vtable *found = a2dp_codec_find_by_name("fake-codec");
+    uint8_t cfg[64];
+    size_t cfgLen = found ? avdtp_build_set_configuration(5, 1, found->codec_type, found->vendor_id,
+                                                          found->vendor_codec_id, kFakeInfo,
+                                                          sizeof kFakeInfo, cfg, sizeof cfg)
+                          : 0;
+    expect_long("[E] registered synthetic vtable builds 18-byte SET_CONFIGURATION", (long)cfgLen, 18);
+    a2dp_codec_caps parsedCfg;
+    memset(&parsedCfg, 0, sizeof parsedCfg);
+    expect_true("[E] built SET_CONFIGURATION parses back",
+                cfgLen > 2 && avdtp_parse_codec(cfg + 2, cfgLen - 2, &parsedCfg));
+    expect_long("[E] parsed SET_CONFIGURATION codec_type is vendor", parsedCfg.codec_type, A2DP_CODEC_VENDOR);
+    expect_long("[E] parsed SET_CONFIGURATION vendor_id matches", (long)parsedCfg.vendor_id, (long)kFakeVendorId);
+    expect_long("[E] parsed SET_CONFIGURATION vendor_codec_id matches", (long)parsedCfg.vendor_codec_id,
+                (long)kFakeCodecId);
+    expect_bytes("[E] parsed SET_CONFIGURATION info matches", parsedCfg.info, parsedCfg.info_len,
+                 kFakeInfo, sizeof kFakeInfo);
+
+    a2dp_codec_registry_reset();
+    a2dp_codec_vtable noName = fake;
+    noName.name = NULL;
+    expect_true("[E] register vtable with NULL name succeeds", a2dp_codec_register(&noName));
+    expect_str("[E] display_name falls back when registered name is NULL",
+               a2dp_codec_display_name(&fakeCaps), "vendor");
+    expect_true("[E] find_by_name ignores empty lookup with NULL-named entry",
+                a2dp_codec_find_by_name("") == NULL);
+    expect_true("[E] find_by_name skips NULL-named entry", a2dp_codec_find_by_name("Fake Codec") == NULL);
+
+    a2dp_codec_registry_reset();
+    a2dp_codec_vtable emptyName = fake;
+    emptyName.name = "";
+    expect_true("[E] register vtable with empty name succeeds", a2dp_codec_register(&emptyName));
+    expect_str("[E] display_name falls back when registered name is empty",
+               a2dp_codec_display_name(&fakeCaps), "vendor");
+    expect_true("[E] find_by_name skips empty-named entry", a2dp_codec_find_by_name("") == NULL);
+
+    a2dp_codec_registry_reset();
+    expect_long("[E] A2DP_CODEC_REGISTRY_MAX == 8", A2DP_CODEC_REGISTRY_MAX, 8);
+    a2dp_codec_vtable slots[A2DP_CODEC_REGISTRY_MAX + 1];
+    for (size_t i = 0; i < A2DP_CODEC_REGISTRY_MAX + 1; i++) {
+        slots[i] = fake;
+        slots[i].vendor_codec_id = (uint16_t)(0x9a00u + i);
+    }
+    for (size_t i = 0; i < A2DP_CODEC_REGISTRY_MAX; i++) {
+        expect_true("[E] register up to A2DP_CODEC_REGISTRY_MAX succeeds", a2dp_codec_register(&slots[i]));
+    }
+    expect_long("[E] count equals A2DP_CODEC_REGISTRY_MAX", (long)a2dp_codec_registered_count(),
+                A2DP_CODEC_REGISTRY_MAX);
+    expect_long("[E] 9th distinct registration is refused",
+                a2dp_codec_register(&slots[A2DP_CODEC_REGISTRY_MAX]), 0);
+    expect_long("[E] count stays at A2DP_CODEC_REGISTRY_MAX after overflow refusal",
+                (long)a2dp_codec_registered_count(), A2DP_CODEC_REGISTRY_MAX);
+
+    a2dp_codec_registry_reset();
+    expect_long("[E] trailing registry reset clears count", (long)a2dp_codec_registered_count(), 0);
+}
+
 int main(void) {
     check_identity();
     check_geometry();
@@ -843,6 +980,7 @@ int main(void) {
     check_select_config();
     check_create_encode();
     check_step_quality();
+    check_registry();
 
     // Self-counting guard: `checks` reflects the assertions that actually ran, including on
     // the early-return paths above, so a regression that skips a whole group trips this.

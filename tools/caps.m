@@ -9,10 +9,15 @@
 #import <Foundation/Foundation.h>
 
 #import "ClassicSession.h"
+#include "a2dp_codec.h"
 #include "avdtp.h"
 
+#ifdef BTBRIDGE_HAVE_EXTRA_CODECS
+extern void btbridge_register_extra_codecs(void);
+#endif
+
 static void printCodec(uint8_t seid, const a2dp_codec_caps *c) {
-    printf("  SEID %u: %-7s", seid, a2dp_codec_name(c));
+    printf("  SEID %u: %-7s", seid, a2dp_codec_display_name(c));
     if (c->codec_type == A2DP_CODEC_VENDOR) printf(" vendor=0x%08x codec=0x%04x", c->vendor_id, c->vendor_codec_id);
     printf(" info=");
     for (size_t i = 0; i < c->info_len; i++) printf("%02x", c->info[i]);
@@ -44,6 +49,9 @@ static void listCodecs(int fd) {
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+#ifdef BTBRIDGE_HAVE_EXTRA_CODECS
+        btbridge_register_extra_codecs();
+#endif
         if (argc < 2) {
             fprintf(stderr, "usage: %s <aa:bb:cc:dd:ee:ff>\n", argv[0]);
             return 2;
