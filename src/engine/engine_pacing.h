@@ -129,3 +129,16 @@ static inline int engine_pacing_poll_timeout_ms(uint64_t now_us, uint64_t deadli
     uint64_t rem_ms = rem_us / 1000ULL;
     return (rem_ms < (uint64_t)max_slice_ms) ? (int)rem_ms : max_slice_ms;
 }
+
+// Ensures at least `min_headroom_us` remain in the ring after reading one `frames_per_call`
+// block, clamped to `max_queued`. Preserves `base_jitter` when it already satisfies that floor.
+static inline uint32_t engine_pacing_jitter_frames(uint32_t base_jitter, int frames_per_call,
+                                                   int rate, uint32_t min_headroom_us,
+                                                   uint32_t max_queued) {
+    if (frames_per_call <= 0 || rate <= 0) return base_jitter <= max_queued ? base_jitter : max_queued;
+    uint64_t headroom = engine_us_to_frames((uint64_t)min_headroom_us, rate);
+    uint64_t need = (uint64_t)frames_per_call + headroom;
+    uint64_t chosen = need > (uint64_t)base_jitter ? need : (uint64_t)base_jitter;
+    if (chosen > (uint64_t)max_queued) chosen = (uint64_t)max_queued;
+    return (uint32_t)chosen;
+}

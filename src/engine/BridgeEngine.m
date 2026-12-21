@@ -626,8 +626,9 @@ static void *encoderMain(void *arg) {
         [self encoderFailed:@"the audio channel isn't usable"];
         return;
     }
-    const uint32_t jitter = (uint32_t)(kJitterSeconds * _rate);
     const uint32_t maxQueued = (uint32_t)(kMaxQueuedSeconds * _rate);
+    const uint32_t jitter = engine_pacing_jitter_frames((uint32_t)(kJitterSeconds * _rate),
+                                                        frames, _rate, 20000u, maxQueued);
     const uint64_t maxBehind = (uint64_t)(kMaxCatchUpSeconds * _rate);
     const uint64_t t0Us = nowUs();
     media_tx_counts tx = {0};

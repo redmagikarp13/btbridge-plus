@@ -33,10 +33,15 @@
 #include "a2dp_codec_aptx.h"
 #endif
 
+#ifdef BTBRIDGE_HAVE_EXTRA_CODECS
+extern void btbridge_register_extra_codecs(void);
+#endif
+
 // Largest frames_per_call any codec this tool can select consumes per encode(): LDAC 128
-// (src/codec/ldac_rtp.h:21) and aptX classic 256 (src/codec/aptx_rtp.h:31). The PCM staging buffer is
-// sized for the wider of the two so one array serves every codec without a per-codec literal.
-#define TONE_MAX_FRAMES 256
+// (src/codec/ldac_rtp.h:21), aptX classic 256 (src/codec/aptx_rtp.h:31), and registered external
+// codecs with up to 1200 samples per call. The PCM staging buffer is sized for the widest so one
+// array serves every codec without a per-codec literal.
+#define TONE_MAX_FRAMES 1200
 
 // Keepalive dither, copied verbatim from src/engine/BridgeEngine.m:39-53 with the same amplitude
 // constant (BridgeEngine.m:37). Spec 003 D-A requires the aptX validation route to exercise the same
@@ -130,7 +135,7 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
                 codec->name, codec->max_packet, sizeof pkt);
         return NO;
     }
-    if (codec->frames_per_call > TONE_MAX_FRAMES) {
+    if (codec->frames_per_call <= 0 || codec->frames_per_call > TONE_MAX_FRAMES) {
         fprintf(stderr, "FAIL: %s frames_per_call %d exceeds TONE_MAX_FRAMES %d\n",
                 codec->name, codec->frames_per_call, TONE_MAX_FRAMES);
         return NO;
@@ -579,9 +584,12 @@ static BOOL playTone(A2DPLink *link, const a2dp_codec_vtable *codec, a2dp_codec 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc < 2) {
-            fprintf(stderr, "usage: %s <aa:bb:cc:dd:ee:ff> [seconds] [rate] [quality 0-2] [codec ldac|aptx]\n", argv[0]);
+            fprintf(stderr, "usage: %s <aa:bb:cc:dd:ee:ff> [seconds] [rate] [quality 0-2] [codec ldac|aptx|<name>]\n", argv[0]);
             return 2;
         }
+#ifdef BTBRIDGE_HAVE_EXTRA_CODECS
+        btbridge_register_extra_codecs();
+#endif
         // spec 011 T4 (REQ-5, D-E): name the pacing mode on the program's FIRST line, before any other
         // output (including the aptx build line) and before any Bluetooth side effect, so every run
         // records which pacing produced its numbers. clean-start is now the default; BTBRIDGE_BURST=1
@@ -627,8 +635,13 @@ int main(int argc, const char *argv[]) {
             return 1;
 #endif
         } else {
-            fprintf(stderr, "usage: %s <aa:bb:cc:dd:ee:ff> [seconds] [rate] [quality 0-2] [codec ldac|aptx]\n", argv[0]);
-            return 2;
+            const a2dp_codec_vtable *ext = a2dp_codec_find_by_name(codecName);
+            if (ext) {
+                codec = ext;
+            } else {
+                fprintf(stderr, "usage: %s <aa:bb:cc:dd:ee:ff> [seconds] [rate] [quality 0-2] [codec ldac|aptx|<name>]\n", argv[0]);
+                return 2;
+            }
         }
 
         NSError *err;

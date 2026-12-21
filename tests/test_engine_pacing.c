@@ -27,8 +27,9 @@
 //   C. Catch-up jump (simple 15 + calls=2 15 + edge 3 + no-jump 6) = 39
 //   D. poll_timeout_ms & saturating arithmetic edges                = 13
 //   E. Negative controls / permanent mutation guards                =  5
+//   F. 1200-frame pacing/catch-up (12) & jitter headroom (10)       = 22
 //   [meta] self-count                                               =  1
-#define kExpectedAssertions 107
+#define kExpectedAssertions 129
 
 static int checks;
 static int failures;
@@ -396,12 +397,91 @@ static void test_section_e_negative_controls(void) {
                 d3 != 3ULL * engine_packet_us(2, kLdacFramesPerCall, 48000));
 }
 
+static void test_section_f_large_frame_and_jitter(void) {
+    const uint64_t t0 = 3000000ULL;
+    const int rate = 48000;
+    const int fpc = 1200;
+    const uint64_t period_want = 25000ULL;
+    const uint64_t max_behind = 2400ULL; // 0.050 s @ 48 kHz
+
+    // 1000 consecutive 1200-sample calls @ 48 kHz: exact zero drift
+    uint64_t sched = 0, last = 0, period = 0;
+    int closed = 0;
+    int mismatches = 0;
+    for (int k = 1; k <= 1000; k++) {
+        uint64_t dl = engine_pacing_deadline_us(t0, &sched, 1, fpc, rate, closed, last, &period);
+        if (dl != t0 + period_want * (uint64_t)k || period != period_want) mismatches++;
+        last = dl;
+        closed = 1;
+    }
+    expect_eq_u64("1200@48k period_us", period, period_want);
+    expect_eq_i("1200@48k 1000 calls zero drift mismatches", mismatches, 0);
+    expect_eq_u64("1200@48k 1000th deadline exact", last, t0 + period_want * 1000ULL);
+
+    // Catch-up jump with frames=1200, max_behind=2400 (0.050 s)
+    {
+        uint64_t consumed = 1200ULL;
+        uint64_t s = 0;
+        uint64_t due = 9600ULL; // 200 ms > 1200 + 2400
+        int jumped = engine_pacing_catchup(due, &consumed, &s, max_behind, fpc, rate, 0, 0, t0);
+        expect_eq_i("1200@48k catchup jump", jumped, 1);
+        expect_eq_u64("1200@48k catchup consumed == due - 1200", consumed, 8400ULL);
+        expect_eq_u64("1200@48k catchup pending preserved (1200)", s, 7200ULL);
+    }
+
+    // No jump at limit (due == consumed + max_behind)
+    {
+        uint64_t consumed = 1200ULL;
+        uint64_t s = 0;
+        int jumped = engine_pacing_catchup(3600ULL, &consumed, &s, max_behind, fpc, rate, 0, 0, t0);
+        expect_eq_i("1200@48k catchup at limit returns 0", jumped, 0);
+        expect_eq_u64("1200@48k catchup at limit consumed unchanged", consumed, 1200ULL);
+        expect_eq_u64("1200@48k catchup at limit sched unchanged", s, 0ULL);
+    }
+
+    // Catch-up slot_closed floor
+    {
+        uint64_t consumed = 1200ULL;
+        uint64_t s = 0;
+        uint64_t last_dl = t0 + 200000ULL; // 9600 frames @ 48 kHz
+        uint64_t due = 9600ULL;
+        int jumped = engine_pacing_catchup(due, &consumed, &s, max_behind, fpc, rate, 1, last_dl, t0);
+        expect_eq_i("1200@48k catchup floor jumped", jumped, 1);
+        expect_eq_u64("1200@48k catchup floor sched == 9600", s, 9600ULL);
+        uint64_t next_dl = engine_pacing_deadline_us(t0, &s, 1, fpc, rate, 1, last_dl, NULL);
+        expect_true("1200@48k catchup floor next deadline > last_dl", next_dl > last_dl);
+    }
+
+    // Jitter headroom sizing (20 ms floor after one frames_per_call read, clamped to max_queued)
+    expect_eq_u64("jitter 128@48k base 1440 unchanged",
+                  engine_pacing_jitter_frames(1440u, 128, 48000, 20000u, 12000u), 1440ULL);
+    expect_eq_u64("jitter 256@48k base 1440 unchanged",
+                  engine_pacing_jitter_frames(1440u, 256, 48000, 20000u, 12000u), 1440ULL);
+    expect_eq_u64("jitter 128@96k base 2880 unchanged",
+                  engine_pacing_jitter_frames(2880u, 128, 96000, 20000u, 24000u), 2880ULL);
+    expect_eq_u64("jitter 1200@48k raised to 2160 (45 ms)",
+                  engine_pacing_jitter_frames(1440u, 1200, 48000, 20000u, 12000u), 2160ULL);
+    expect_eq_u64("jitter 1200@48k clamped to max_queued 1800",
+                  engine_pacing_jitter_frames(1440u, 1200, 48000, 20000u, 1800u), 1800ULL);
+    expect_eq_u64("jitter invalid frames=0 returns base",
+                  engine_pacing_jitter_frames(1440u, 0, 48000, 20000u, 12000u), 1440ULL);
+    expect_eq_u64("jitter invalid frames=-1 returns base",
+                  engine_pacing_jitter_frames(1440u, -1, 48000, 20000u, 12000u), 1440ULL);
+    expect_eq_u64("jitter invalid rate=0 returns base",
+                  engine_pacing_jitter_frames(1440u, 1200, 0, 20000u, 12000u), 1440ULL);
+    expect_eq_u64("jitter invalid rate=-48000 returns base",
+                  engine_pacing_jitter_frames(1440u, 1200, -48000, 20000u, 12000u), 1440ULL);
+    expect_eq_u64("jitter invalid frames=0 clamps base to max_queued",
+                  engine_pacing_jitter_frames(5000u, 0, 48000, 20000u, 1800u), 1800ULL);
+}
+
 int main(void) {
     test_section_a_ldac();
     test_section_b_aptx_priming();
     test_section_c_catchup();
     test_section_d_poll_and_saturation();
     test_section_e_negative_controls();
+    test_section_f_large_frame_and_jitter();
 
     int executed = checks + 1;
     checks++;
