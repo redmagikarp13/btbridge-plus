@@ -46,7 +46,7 @@ static bool ldac_select_config(const a2dp_codec_vtable *self, const a2dp_codec_c
         // The caller's own buffer first (a2dp_codec.h, select_config): the caller's mistake is
         // reported before the sink's, and the test pins that order.
         reason = A2DP_REFUSE_BUFFER_SMALL;
-    } else if (caps->info_len < self->max_config_len) {
+    } else if (caps->info_len < a2dp_codec_min_caps_len(self)) {
         // The endpoint scan screens this too (A2DPLink.m:152, a `continue` with no message);
         // restating it keeps the adapter safe when called on a caps that never went through
         // that loop.
@@ -114,6 +114,7 @@ const a2dp_codec_vtable a2dp_codec_ldac = {
     .min_media_mtu = LDAC_RTP_MIN_MTU,         // ldac_rtp.h:24
     .max_packet = LDAC_RTP_MAX_PACKET,         // ldac_rtp.h:28
     .max_config_len = LDAC_MAX_CONFIG_LEN,     // ldac_rtp.h:37
+    .min_caps_info_len = LDAC_MAX_CONFIG_LEN,  // ldac_rtp.h:37
     // The shared matcher, assigned directly: no shim binds &a2dp_codec_ldac here, so the ids the
     // decision uses are the caller's, whatever vtable it is (plan D-9a, src/codec/a2dp_codec.c).
     .matches = a2dp_codec_match_ids,

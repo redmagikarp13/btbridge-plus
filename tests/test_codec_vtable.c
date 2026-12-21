@@ -58,11 +58,11 @@
 #include "avdtp_fixtures.h"
 
 // Total assertions main() must execute, counting the self-check itself. Breakdown, so a
-// future edit knows what it is changing: check_identity 8, check_geometry 8,
+// future edit knows what it is changing: check_identity 8, check_geometry 13,
 // check_matches 17, check_select_config 53, check_create_encode 8, check_step_quality 21, [meta] 1.
 // The [meta] line below is what proves this number, not this comment: it compares the count
 // that actually ran against the define, and the T2 fix round caught two wrong guesses here.
-#define kExpectedAssertions 122
+#define kExpectedAssertions 127
 
 #define kSentinel 0xa5       // fills every output buffer before a call that may refuse
 #define kLenSentinel 0xa5a5u // fills *out_len before a call that may refuse
@@ -195,6 +195,20 @@ static void check_geometry(void) {
     // adapter with a longer element than it would overflow that buffer in T3.
     expect_true("[E] max_config_len fits A2DP_CODEC_MAX_CONFIG",
                 a2dp_codec_ldac.max_config_len <= (size_t)A2DP_CODEC_MAX_CONFIG);
+    expect_long("[E] min_caps_info_len is REQ-2's literal 2", (long)a2dp_codec_ldac.min_caps_info_len, 2);
+    expect_long("[E] a2dp_codec_min_caps_len(&a2dp_codec_ldac) == 2",
+                (long)a2dp_codec_min_caps_len(&a2dp_codec_ldac), 2);
+    a2dp_codec_vtable splitVt = a2dp_codec_ldac;
+    splitVt.min_caps_info_len = 4;
+    splitVt.max_config_len = 8;
+    expect_long("[E] a2dp_codec_min_caps_len prefers explicit min_caps_info_len (4 over 8)",
+                (long)a2dp_codec_min_caps_len(&splitVt), 4);
+    a2dp_codec_vtable fallbackVt = a2dp_codec_ldac;
+    fallbackVt.min_caps_info_len = 0;
+    fallbackVt.max_config_len = 3;
+    expect_long("[E] a2dp_codec_min_caps_len falls back to max_config_len when min_caps_info_len is 0",
+                (long)a2dp_codec_min_caps_len(&fallbackVt), 3);
+    expect_long("[E] a2dp_codec_min_caps_len(NULL) == 0", (long)a2dp_codec_min_caps_len(NULL), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -445,6 +459,7 @@ static void check_select_config(void) {
     // gating on LDAC_MAX_CONFIG_LEN alone would let a 1-byte buffer through and then write two.
     a2dp_codec_vtable asBig = a2dp_codec_ldac;
     asBig.max_config_len = 3;
+    asBig.min_caps_info_len = 3;
     memset(out, kSentinel, sizeof out);
     len = kLenSentinel;
     why = A2DP_REFUSE_NONE;

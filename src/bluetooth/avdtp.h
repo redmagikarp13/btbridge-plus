@@ -73,7 +73,7 @@ typedef struct {
     uint8_t codec_type; // A2DP_CODEC_*
     uint32_t vendor_id; // vendor codecs only
     uint16_t vendor_codec_id;
-    uint8_t info[32]; // codec-specific bytes after the type (and vendor ids)
+    uint8_t info[40]; // codec-specific bytes after the type (and vendor ids)
     size_t info_len;
     bool delay_reporting;
 } a2dp_codec_caps;

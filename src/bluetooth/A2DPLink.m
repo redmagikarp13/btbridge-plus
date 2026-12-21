@@ -234,13 +234,12 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
             busy = YES;
             continue;
         }
-        // The endpoint has to advertise at least as many information bytes as the codec's own
-        // element, which for LDAC is the `< 2` this line carried before the vtable existed.
+        // The endpoint has to advertise at least min_caps_info_len bytes (falling back to
+        // max_config_len when zero; a2dp_codec_min_caps_len in a2dp_codec.h), which for LDAC
+        // is the `< 2` this line carried before the vtable existed.
         // SOFT refusal (plan D-9b): skip the SEID and set no *error, so the text the user gets
         // stays the one below. The adapter repeats the same gate as A2DP_REFUSE_CAPS_TOO_SHORT.
-        // A2DP_CODEC_MAX_CONFIG is still one number playing two roles here - the most an
-        // adapter may write and the least it must read; a2dp_codec.h notes the split.
-        if (caps->info_len < codec->max_config_len) continue;
+        if (caps->info_len < a2dp_codec_min_caps_len(codec)) continue;
         return seps[i].seid;
     }
     if (error) {

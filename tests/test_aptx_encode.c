@@ -329,8 +329,9 @@ static void check_identity(void) {
                  cfg_len == APTX_MAX_CONFIG_LEN && cfg[0] == (APTX_CFG_STEREO | APTX_CFG_48) &&
                  why == A2DP_REFUSE_NONE;
     expect_true("[E] geometry: frames_per_call == APTX_FRAME_SAMPLES, max_config_len == "
-                "APTX_MAX_CONFIG_LEN == 1, and select_config writes that one octet (0x12 at 48 kHz)",
+                "APTX_MAX_CONFIG_LEN == 1, min_caps_info_len == APTX_MAX_CONFIG_LEN, and select_config writes that one octet (0x12 at 48 kHz)",
                 vt->frames_per_call == APTX_FRAME_SAMPLES && vt->max_config_len == APTX_MAX_CONFIG_LEN &&
+                    vt->min_caps_info_len == APTX_MAX_CONFIG_LEN &&
                     APTX_MAX_CONFIG_LEN == 1 && cfg_ok);
 
     // One aptX frame per packet (plan D-B, N = 1; the adapter asserts it), no payload header (spec 003

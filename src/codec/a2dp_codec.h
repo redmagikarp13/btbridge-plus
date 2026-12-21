@@ -16,10 +16,10 @@
 
 // Largest codec information element any vtable can return, so a caller sizes one fixed
 // buffer for SET_CONFIGURATION instead of hard-coding a length: the media codec category is
-// 2 + 6 + A2DP_CODEC_MAX_CONFIG for a vendor codec. LDAC's element is 2 bytes
-// (src/codec/ldac_rtp.h:35-37, ldac_rtp_config writes out[2]); a codec with a longer
-// information element raises this number when that codec is added.
-#define A2DP_CODEC_MAX_CONFIG 2
+// 2 + 6 + A2DP_CODEC_MAX_CONFIG for a vendor codec. Sized to hold wide vendor capability
+// elements without per-codec dynamic allocation; each adapter still declares its own
+// max_config_len <= A2DP_CODEC_MAX_CONFIG.
+#define A2DP_CODEC_MAX_CONFIG 40
 
 // A live per-stream codec instance. The layout belongs to the contract instead of to an
 // adapter: with two adapters in one program, each defining struct a2dp_codec its own way, the
@@ -86,12 +86,11 @@ typedef struct a2dp_codec_vtable {
     int max_packet;
     // Bytes of codec information select_config may write; must stay <= A2DP_CODEC_MAX_CONFIG
     // (LDAC: 2, the rate and channel octets of src/codec/ldac_rtp.h:35-37).
-    // TODO(005): today one number plays two roles - the most an adapter may WRITE and the
-    // least it needs to READ from the sink's element. They coincide for LDAC (2 of 2) and will
-    // not for a 40-byte element on a sink advertising fewer bytes than the codec needs, where
-    // a short read is a soft refusal and a long write is a buffer overflow. Split the field
-    // when the second codec lands; do not reuse this one for both.
     size_t max_config_len;
+    // Minimum codec information bytes required from the sink's capability element during
+    // endpoint scanning and select_config. Zero falls back to max_config_len (see
+    // a2dp_codec_min_caps_len) for compatibility with vtables that omit this field.
+    size_t min_caps_info_len;
 
     // --- operations ------------------------------------------------------
     // Does this vtable own the endpoint's capability element? Compares identity only:
@@ -164,3 +163,10 @@ extern const a2dp_codec_vtable a2dp_codec_ldac;
 // Defined in src/codec/a2dp_codec.c, which depends on no adapter (plan D-9c); the function
 // reads no codec-specific value, only the two structs' identity fields.
 bool a2dp_codec_match_ids(const a2dp_codec_vtable *vt, const a2dp_codec_caps *c);
+
+// Minimum sink capability info length for a vtable: returns min_caps_info_len when set,
+// otherwise falls back to max_config_len. Returns 0 for a NULL vtable.
+static inline size_t a2dp_codec_min_caps_len(const a2dp_codec_vtable *vt) {
+    if (!vt) return 0;
+    return vt->min_caps_info_len ? vt->min_caps_info_len : vt->max_config_len;
+}

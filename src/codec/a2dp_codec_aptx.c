@@ -136,6 +136,10 @@ static bool aptx_select_config(const a2dp_codec_vtable *self, const a2dp_codec_c
         if (why) *why = A2DP_REFUSE_BUFFER_SMALL;
         return false; // nothing written, so a refusal cannot reach the wire (a2dp_codec.h:110-112)
     }
+    if (caps->info_len < a2dp_codec_min_caps_len(self)) {
+        if (why) *why = A2DP_REFUSE_CAPS_TOO_SHORT;
+        return false;
+    }
     return aptx_config_select(caps, sample_rate, out, cap, out_len, why);
 }
 
@@ -360,6 +364,7 @@ const a2dp_codec_vtable a2dp_codec_aptx = {
     .min_media_mtu = APTX_RTP_MIN_MTU,     // aptx_rtp.h: plan D-B, the packet must fit whole
     .max_packet = APTX_RTP_MAX_PACKET,     // aptx_rtp.h: H + 0 + N*256 = 0 + 256 at the default H,N
     .max_config_len = APTX_MAX_CONFIG_LEN, // aptx_rtp.h, one octet
+    .min_caps_info_len = APTX_MAX_CONFIG_LEN, // aptx_rtp.h, one octet
     .matches = a2dp_codec_match_ids,
     .select_config = aptx_select_config, // delegates to aptx_config_select, with the I3 gate
     .create = aptx_create,
