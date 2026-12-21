@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>BTBridge</string>
+	<string>BTBridge+</string>
 	<key>CFBundleExecutable</key>
 	<string>BTBridge</string>
 	<key>CFBundleIdentifier</key>
 	<string>local.btbridge</string>
 	<key>CFBundleName</key>
-	<string>BTBridge</string>
+	<string>BTBridge+</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -21,9 +21,9 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>BTBridge sends your Mac's audio to your headphones over LDAC. Nothing is recorded or saved.</string>
+	<string>BTBridge+ sends your Mac's audio to your headphones over LDAC or opt-in aptX. Nothing is recorded or saved.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>BTBridge connects to your paired headphones to stream audio.</string>
+	<string>BTBridge+ connects to your paired headphones to stream audio.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>

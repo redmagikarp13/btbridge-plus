@@ -316,7 +316,7 @@ static NSString *const kRateKey = @"sampleRate";
     [_menu addItem:rate];
 
     [_menu addItem:NSMenuItem.separatorItem];
-    [_menu addItemWithTitle:@"Quit BTBridge" action:@selector(terminate:) keyEquivalent:@"q"];
+    [_menu addItemWithTitle:@"Quit BTBridge+" action:@selector(terminate:) keyEquivalent:@"q"];
     _item.menu = _menu;
     [self refresh];
 }
@@ -330,7 +330,7 @@ static NSString *const kRateKey = @"sampleRate";
     BOOL busy = _state == BridgeStateConnecting || _state == BridgeStateStopping;
     BOOL aptx = [self.codecName isEqualToString:@"aptx"];
     NSString *symbol = streaming ? @"headphones.circle.fill" : @"headphones";
-    _item.button.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:@"BTBridge"];
+    _item.button.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:@"BTBridge+"];
     _statusLine.title = _message;
     _toggle.title = streaming ? @"Stop" : (aptx ? @"Start aptX" : @"Start LDAC");
     _toggle.enabled = !busy && (streaming || self.deviceAddress != nil);

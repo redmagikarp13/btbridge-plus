@@ -305,8 +305,8 @@ $(APTX_APP): $(APP_SRCS) app/Info.plist $(BLUETOOTH) $(AUDIO) $(CODEC) $(ENGINE)
 	rm -rf $@ $(BUILD)/BTBridge-aptx.dSYM
 	mkdir -p $@/Contents/MacOS
 	cp app/Info.plist $@/Contents/Info.plist
-	plutil -replace CFBundleName -string 'BTBridge (aptX)' $@/Contents/Info.plist
-	plutil -replace CFBundleDisplayName -string 'BTBridge (aptX)' $@/Contents/Info.plist
+	plutil -replace CFBundleName -string 'BTBridge+ (aptX)' $@/Contents/Info.plist
+	plutil -replace CFBundleDisplayName -string 'BTBridge+ (aptX)' $@/Contents/Info.plist
 	$(CC) $(OBJCFLAGS) $(INCLUDES) $(FFMPEG_CFLAGS) $(APTX_N_FLAG) $(APTX_H_FLAG) -DBTBRIDGE_HAVE_APTX=1 \
 		-Iapp -DBTBRIDGE_TEST_HOOKS=$(TEST_HOOKS) \
 		$(APP_SRCS) $(BLUETOOTH) $(AUDIO) $(CODEC) $(APTX_CODEC) src/codec/aptx_rtp.c $(ENGINE) $(LDAC_LIB) \

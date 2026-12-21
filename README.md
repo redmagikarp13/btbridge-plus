@@ -1,10 +1,13 @@
-# BTBridge
+# BTBridge+
 
-Stream your Mac's audio to Bluetooth headphones over **[LDAC](https://en.wikipedia.org/wiki/LDAC_(codec))**: a codec macOS doesn't
-support. BTBridge is a small menu bar app; no kernel extension, no driver, System
-Integrity Protection stays on.
+Enhanced fork of **[BTBridge](https://github.com/br0kenpixel/mac-ldac-btbridge)** — stream your
+Mac's audio to Bluetooth headphones over **[LDAC](https://en.wikipedia.org/wiki/LDAC_(codec))** (plus
+opt-in **aptX classic** via FFmpeg), with bidirectional **AVRCP** absolute volume/mute sync,
+five-step **LDAC Adaptive Bitrate (Auto)**, and an opt-in **Experimental (798 kbps)** mode. No
+kernel extension, no driver, System Integrity Protection stays on.
 
-Tested on an Intel MacBook Pro (MacBookPro16,3, macOS 15.8) with Sony WH-1000XM6.
+Upstream was tested on an Intel MacBook Pro (`MacBookPro16,3`, macOS 15.8) with Sony WH-1000XM6.
+This fork has additionally been tested on Apple Silicon (M1) with Xtra Pro headphones (`48 kHz`).
 It relies on private, undocumented macOS interfaces; see [Caveats](#caveats).
 
 > ⚠️ AI Disclosure
@@ -26,7 +29,7 @@ since Android 8. macOS doesn't support it: with non-Apple headphones it streams 
 | Sample rate          | 44.1 or 48 kHz; headphones not on Apple's 48 kHz allowlist get 44.1 kHz | 44.1, 48, 88.2 or 96 kHz                                       |
 | Lossless             | no                                                                      | no, not even at 990 kbps                                       |
 | Connection stability | very robust; macOS gives its own audio stream radio and Wi-Fi priority  | 990 kbps can drop out; BTBridge's stream gets no such priority |
-| macOS integration    | normal output device, volume keys, microphone                           | none while streaming (see Caveats)                             |
+| macOS integration    | normal output device, volume keys, microphone                           | AVRCP volume/mute sync; no microphone/calls while streaming    |
 
 In practice, Apple's AAC encoder is very good and close to transparent for most
 listeners and material. LDAC at 990 kbps carries roughly four times the data, and the
@@ -66,10 +69,10 @@ The private protocol details are in [docs/protocol.md](docs/protocol.md).
 ## Build
 
 ```sh
-git clone --recurse-submodules https://github.com/br0kenpixel/mac-ldac-btbridge.git
-cd mac-ldac-btbridge
+git clone --recurse-submodules https://github.com/redmagikarp13/btbridge-plus.git
+cd btbridge-plus
 ./scripts/make-signing-cert.sh   # optional, see below
-make                             # build/release/BTBridge.app
+make                             # build/release/BTBridge.app (display name: BTBridge+)
 make install                     # optional: copy to /Applications
 ```
 
@@ -90,11 +93,12 @@ a check and not a comment: the default binary must link neither `libavcodec` nor
 aptX flavor bundle that exists in the same build directory must link both.
 
 Optional aptX flavor: `make aptx-app` builds a separate `build/release/BTBridge-aptx.app`
-("BTBridge (aptX)") that links the aptX (classic) encoder against FFmpeg's libavcodec, found via
+("BTBridge+ (aptX)") that links the aptX (classic) encoder against FFmpeg's libavcodec, found via
 `pkg-config` (`brew install pkg-config ffmpeg`). The default `make` needs only the Xcode Command
 Line Tools and never links libavcodec; `make install` still installs only the default build, and
 the aptX flavor needs that Homebrew FFmpeg present at runtime, so it is for building locally,
-not for distributing.
+not for distributing. Both bundles keep `CFBundleIdentifier` `local.btbridge` so macOS preserves
+your System Audio Recording permission.
 
 ## Use
 
@@ -104,11 +108,13 @@ not for distributing.
 3. Click **Start LDAC**. The headphones drop out for 3–5 seconds and come back on LDAC.
 4. Click **Stop** (or quit) to hand them back to macOS.
 
-| Quality          | Bitrate  |                                              |
-| ---------------- | -------- | -------------------------------------------- |
-| High             | 990 kbps | best quality, most sensitive to interference |
-| Standard         | 660 kbps |                                              |
-| Connection-first | 330 kbps | most robust                                  |
+| Quality                  | Bitrate            |                                                            |
+| ------------------------ | ------------------ | ---------------------------------------------------------- |
+| High                     | 990 kbps           | best official quality, may saturate `classic.xpc`          |
+| Standard                 | 660 kbps           | stable default balance                                     |
+| Connection-first         | 330 kbps           | most robust                                                |
+| Adaptive (Auto)          | 330–990 kbps       | 5-step ABR (990/660/492/396/330), soft-caps below 990      |
+| Experimental (798 kbps)  | ~798 kbps (48 kHz) | opt-in 2-frame non-standard mode (545 B RTP, `187.5 pkt/s`) |
 
 96 kHz only helps with genuinely high-resolution sources and is best paired with High.
 While streaming, the Mac's speakers run at the chosen rate; they're restored afterwards.
@@ -117,10 +123,15 @@ While streaming, the Mac's speakers run at the chosen rate; they're restored aft
 
 - **Private APIs.** The `bluetoothd` interface is undocumented and was reverse-engineered;
   any macOS update can break it.
-- **No volume keys, mic or calls while streaming.** macOS doesn't see the headphones as
-  an audio device during streaming; use the headphones' own controls.
-- **990 kbps can glitch.** BTBridge's channel doesn't get the radio and Wi-Fi coexistence
-  priority macOS gives its own A2DP stream. Use 660 or 330 kbps if you hear dropouts.
+- **No mic or calls while streaming.** macOS doesn't see the headphones as an audio
+  device during streaming. Volume keys (`F10`/`F11`/`F12`) and mute sync over AVRCP
+  Absolute Volume when the headset supports `EVENT_VOLUME_CHANGED` (`0x0d`).
+- **990 kbps can glitch.** BTBridge+'s channel doesn't get the radio and Wi-Fi coexistence
+  priority macOS gives its own A2DP stream. Use **Standard (660 kbps)**, **Adaptive (Auto)**,
+  or **Connection-first (330 kbps)** if you hear dropouts.
+- **Experimental (798 kbps)** bypasses libldac's fixed 2-DH5 EQMID table to emit 266 B × 2
+  frames (545 B RTP) using the same 12-subband preset as 660 kbps. Verified at 48 kHz on a
+  single headset; compatibility with other receivers and 96 kHz is untested.
 - **Default bundle is LDAC-only.** `BTBridge.app` has no SBC/AAC/aptX fallback; aptX classic requires the separate local `make aptx-app` build (`BTBridge-aptx.app`). See [docs/codecs-and-licensing.md](docs/codecs-and-licensing.md) for aptX HD, aptX Adaptive, and patent/licensing boundaries.
 
 ## Troubleshooting
@@ -157,6 +168,7 @@ private, see [docs/codecs-and-licensing.md](docs/codecs-and-licensing.md).
 
 ## Credits
 
+- Original project: [BTBridge](https://github.com/br0kenpixel/mac-ldac-btbridge) by Fábián Varga (`GPL-3.0-only`).
 - [libldac](https://android.googlesource.com/platform/external/libldac) from the Android
   Open Source Project (Apache-2.0); see its `LICENSE` and `NOTICE`.
 - The take-over approach was learned from studying the Lucid app's macOS 26 design and
