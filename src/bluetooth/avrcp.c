@@ -518,6 +518,10 @@ int avrcp_read_frames(avrcp_channel *ch, avrcp_frame_cb cb, void *ctx) {
     return 1;
 }
 
+#define AVRCP_HS_MIN_TX_GAP_MS 20ULL
+#define AVRCP_HS_RETRY_DELAY_MS 100ULL
+#define AVRCP_HS_MAX_CAPS_RETRIES 1u
+
 typedef enum {
     HS_WAIT_CAPS = 0,
     HS_WAIT_REG = 1,
@@ -532,7 +536,29 @@ typedef struct {
     uint8_t tx_reg;
     uint8_t vol;
     avrcp_off_reason reason;
+    uint64_t deadline_ms;
+    uint64_t last_tx_ms;
+    bool has_last_tx;
+    uint8_t caps_retries;
+    uint64_t retry_at_ms;
 } hs_ctx;
+
+// Enforce a minimum spacing between consecutive handshake TX frames to avoid
+// back-to-back turnaround rejections without adding latency to live volume keys.
+static bool hs_send_paced(hs_ctx *hs, const uint8_t *frame, size_t len) {
+    if (hs->has_last_tx) {
+        uint64_t now = monotonic_ms();
+        uint64_t target = hs->last_tx_ms + AVRCP_HS_MIN_TX_GAP_MS;
+        if (now < target && now < hs->deadline_ms) {
+            uint64_t sleep_until = target < hs->deadline_ms ? target : hs->deadline_ms;
+            usleep((useconds_t)((sleep_until - now) * 1000ULL));
+        }
+    }
+    if (!avrcp_send_frame(hs->ch, frame, len)) return false;
+    hs->last_tx_ms = monotonic_ms();
+    hs->has_last_tx = true;
+    return true;
+}
 
 static void handshake_frame_cb(void *ctx, const avrcp_msg *msg, const uint8_t *raw, size_t len) {
     (void)raw;
@@ -543,7 +569,7 @@ static void handshake_frame_cb(void *ctx, const avrcp_msg *msg, const uint8_t *r
     if (!msg->is_response) {
         uint8_t reply[AVRCP_MAX_FRAME];
         size_t rlen = avrcp_build_command_reply(msg, reply, sizeof(reply));
-        if (rlen > 0u && !avrcp_send_frame(hs->ch, reply, rlen)) {
+        if (rlen > 0u && !hs_send_paced(hs, reply, rlen)) {
             if (hs->state != HS_DONE) {
                 hs->state = HS_FAIL;
                 hs->reason = AVRCP_OFF_CLOSED;
@@ -555,6 +581,7 @@ static void handshake_frame_cb(void *ctx, const avrcp_msg *msg, const uint8_t *r
     if (hs->state == HS_DONE) return;
 
     if (hs->state == HS_WAIT_CAPS) {
+        if (hs->retry_at_ms != 0u) return;
         if (msg->tx_label != hs->tx_caps || msg->ipid || msg->profile_id != AVRCP_PROFILE_ID ||
             msg->opcode != AVRCP_OP_VENDOR_DEPENDENT || msg->pdu_id != AVRCP_PDU_GET_CAPABILITIES) {
             return;
@@ -565,6 +592,14 @@ static void handshake_frame_cb(void *ctx, const avrcp_msg *msg, const uint8_t *r
         if (!avrcp_parse_get_capabilities_rsp(msg, &cap_id, &items, &count) ||
             cap_id != AVRCP_CAP_EVENTS_SUPPORTED ||
             !avrcp_has_event(items, count, AVRCP_EVENT_VOLUME_CHANGED)) {
+            if (msg->ctype_or_rsp == AVRCP_RSP_REJECTED &&
+                msg->params && msg->params_len >= 1u &&
+                msg->params[0] == AVRCP_ERR_INVALID_COMMAND &&
+                hs->caps_retries < AVRCP_HS_MAX_CAPS_RETRIES) {
+                hs->caps_retries++;
+                hs->retry_at_ms = monotonic_ms() + AVRCP_HS_RETRY_DELAY_MS;
+                return;
+            }
             hs->state = HS_FAIL;
             hs->reason = (msg->ctype_or_rsp == AVRCP_RSP_REJECTED)
                              ? AVRCP_OFF_REJECTED
@@ -575,7 +610,7 @@ static void handshake_frame_cb(void *ctx, const avrcp_msg *msg, const uint8_t *r
         uint8_t reg_req[32];
         size_t reg_len = avrcp_build_register_notification(hs->tx_reg, AVRCP_EVENT_VOLUME_CHANGED, 0u,
                                                            reg_req, sizeof(reg_req));
-        if (reg_len == 0u || !avrcp_send_frame(hs->ch, reg_req, reg_len)) {
+        if (reg_len == 0u || !hs_send_paced(hs, reg_req, reg_len)) {
             hs->state = HS_FAIL;
             hs->reason = AVRCP_OFF_CLOSED;
             return;
@@ -609,6 +644,8 @@ bool avrcp_handshake(avrcp_channel *ch, int timeout_ms, uint8_t *out_vol, avrcp_
         return false;
     }
 
+    uint64_t deadline_ms = monotonic_ms() + (timeout_ms > 0 ? (uint64_t)timeout_ms : 0ULL);
+
     hs_ctx hs = {
         .ch = ch,
         .state = HS_WAIT_CAPS,
@@ -616,11 +653,16 @@ bool avrcp_handshake(avrcp_channel *ch, int timeout_ms, uint8_t *out_vol, avrcp_
         .tx_reg = 0,
         .vol = 0,
         .reason = AVRCP_OFF_NONE,
+        .deadline_ms = deadline_ms,
+        .last_tx_ms = 0,
+        .has_last_tx = false,
+        .caps_retries = 0,
+        .retry_at_ms = 0,
     };
 
     uint8_t req[32];
     size_t req_len = avrcp_build_get_capabilities(hs.tx_caps, AVRCP_CAP_EVENTS_SUPPORTED, req, sizeof(req));
-    if (req_len == 0u || !avrcp_send_frame(ch, req, req_len)) {
+    if (req_len == 0u || !hs_send_paced(&hs, req, req_len)) {
         if (out_reason) *out_reason = AVRCP_OFF_CLOSED;
         return false;
     }
@@ -637,15 +679,30 @@ bool avrcp_handshake(avrcp_channel *ch, int timeout_ms, uint8_t *out_vol, avrcp_
         }
     }
 
-    uint64_t deadline_ms = monotonic_ms() + (timeout_ms > 0 ? (uint64_t)timeout_ms : 0ULL);
-
     for (;;) {
         uint64_t now = monotonic_ms();
-        if (now >= deadline_ms) {
+        if (now >= hs.deadline_ms) {
             if (out_reason) *out_reason = AVRCP_OFF_TIMEOUT;
             return false;
         }
-        uint64_t rem64 = deadline_ms - now;
+        if (hs.retry_at_ms != 0u && now >= hs.retry_at_ms) {
+            hs.retry_at_ms = 0u;
+            hs.tx_caps = avrcp_alloc_tx_label(ch);
+            size_t retry_len = avrcp_build_get_capabilities(hs.tx_caps, AVRCP_CAP_EVENTS_SUPPORTED,
+                                                            req, sizeof(req));
+            if (retry_len == 0u || !hs_send_paced(&hs, req, retry_len)) {
+                if (out_reason) *out_reason = AVRCP_OFF_CLOSED;
+                return false;
+            }
+            now = monotonic_ms();
+            if (now >= hs.deadline_ms) {
+                if (out_reason) *out_reason = AVRCP_OFF_TIMEOUT;
+                return false;
+            }
+        }
+        uint64_t wake_ms = hs.deadline_ms;
+        if (hs.retry_at_ms != 0u && hs.retry_at_ms < wake_ms) wake_ms = hs.retry_at_ms;
+        uint64_t rem64 = wake_ms > now ? (wake_ms - now) : 0ULL;
         int rem = rem64 > 60000ULL ? 60000 : (int)rem64;
 
         struct pollfd pfd = { .fd = ch->fd, .events = POLLIN };

@@ -4,17 +4,19 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "avrcp.h"
 
-#define kExpectedAssertions 197
+#define kExpectedAssertions 213
 
 static int checks;
 static int failures;
@@ -517,6 +519,10 @@ typedef enum {
     PEER_EOF = 3,
     PEER_TIMEOUT = 4,
     PEER_MISMATCH_TX_LABEL = 5,
+    PEER_CAPS_REJECT_ONCE = 6,
+    PEER_CAPS_REJECT_TWICE = 7,
+    PEER_CAPS_REJECT_INVALID_PARAM = 8,
+    PEER_INTERLEAVED_TX_GAP = 9,
 } peer_mode;
 
 typedef struct {
@@ -524,10 +530,23 @@ typedef struct {
     peer_mode mode;
     int saw_interleaved_reply;
     int saw_post_done_reply;
+    int caps_req_count;
+    int saw_retry_new_label;
+    uint64_t retry_delay_ms;
+    uint64_t tx_gap_ms;
 } peer_ctx;
+
+static uint64_t test_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
 
 static int peer_read_msg(avrcp_channel *pch, avrcp_msg *out) {
     for (;;) {
+        struct pollfd pfd = { .fd = pch->fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, 500);
+        if (pr <= 0) return -1;
         uint8_t buf[AVRCP_MAX_FRAME];
         ssize_t r = read(pch->fd, buf, sizeof(buf));
         if (r <= 0) return -1;
@@ -572,8 +591,64 @@ static void *peer_thread(void *arg) {
         close(ctx->fd);
         return NULL;
     }
+    ctx->caps_req_count = 1;
+    uint64_t first_req_ms = test_now_ms();
 
-    if (ctx->mode == PEER_SUCCESS_INTERLEAVED) {
+    if (ctx->mode == PEER_CAPS_REJECT_ONCE ||
+        ctx->mode == PEER_CAPS_REJECT_TWICE ||
+        ctx->mode == PEER_CAPS_REJECT_INVALID_PARAM) {
+        uint8_t err = (ctx->mode == PEER_CAPS_REJECT_INVALID_PARAM)
+                          ? AVRCP_ERR_INVALID_PARAMETER
+                          : AVRCP_ERR_INVALID_COMMAND;
+        uint8_t rej_caps[14] = {
+            (uint8_t)((req.tx_label << 4) | 0x02),
+            0x11, 0x0e, AVRCP_RSP_REJECTED, 0x48, 0x00, 0x00, 0x19, 0x58,
+            AVRCP_PDU_GET_CAPABILITIES, 0x00, 0x00, 0x01, err
+        };
+        uint64_t rej_sent_ms = test_now_ms();
+        avrcp_send_frame(&pch, rej_caps, sizeof(rej_caps));
+
+        if (ctx->mode == PEER_CAPS_REJECT_ONCE) {
+            // Send a sink command while the host is in retry backoff to ensure it stays responsive.
+            uint8_t sink_cmd[14] = {0x60, 0x11, 0x0e, 0x01, 0x48, 0x00, 0x00, 0x19, 0x58, 0x10, 0x00, 0x00, 0x01, 0x03};
+            avrcp_send_frame(&pch, sink_cmd, sizeof(sink_cmd));
+        }
+
+        uint8_t first_label = req.tx_label;
+        for (;;) {
+            if (peer_read_msg(&pch, &req) != 0) {
+                close(ctx->fd);
+                return NULL;
+            }
+            if (req.is_response && req.tx_label == 6 &&
+                req.ctype_or_rsp == AVRCP_RSP_IMPLEMENTED &&
+                req.pdu_id == AVRCP_PDU_GET_CAPABILITIES) {
+                ctx->saw_interleaved_reply = 1;
+                continue;
+            }
+            break;
+        }
+        ctx->caps_req_count = 2;
+        ctx->saw_retry_new_label = (req.tx_label != first_label);
+        ctx->retry_delay_ms = test_now_ms() - rej_sent_ms;
+
+        if (ctx->mode == PEER_CAPS_REJECT_TWICE) {
+            uint8_t rej2[14] = {
+                (uint8_t)((req.tx_label << 4) | 0x02),
+                0x11, 0x0e, AVRCP_RSP_REJECTED, 0x48, 0x00, 0x00, 0x19, 0x58,
+                AVRCP_PDU_GET_CAPABILITIES, 0x00, 0x00, 0x01, AVRCP_ERR_INVALID_COMMAND
+            };
+            avrcp_send_frame(&pch, rej2, sizeof(rej2));
+            close(ctx->fd);
+            return NULL;
+        }
+        if (ctx->mode == PEER_CAPS_REJECT_INVALID_PARAM) {
+            close(ctx->fd);
+            return NULL;
+        }
+    }
+
+    if (ctx->mode == PEER_SUCCESS_INTERLEAVED || ctx->mode == PEER_INTERLEAVED_TX_GAP) {
         // Interleave sink GetCapabilities(0x03) command with tx_label=5 before answering host.
         uint8_t sink_cmd[14] = {0x50, 0x11, 0x0e, 0x01, 0x48, 0x00, 0x00, 0x19, 0x58, 0x10, 0x00, 0x00, 0x01, 0x03};
         avrcp_send_frame(&pch, sink_cmd, sizeof(sink_cmd));
@@ -586,6 +661,7 @@ static void *peer_thread(void *arg) {
             auto_rsp.pdu_id == AVRCP_PDU_GET_CAPABILITIES &&
             auto_rsp.params_len == 2 && auto_rsp.params[0] == 0x03 && auto_rsp.params[1] == 0x00) {
             ctx->saw_interleaved_reply = 1;
+            ctx->tx_gap_ms = test_now_ms() - first_req_ms;
         }
     }
 
@@ -668,7 +744,7 @@ static void *peer_thread(void *arg) {
 }
 
 static void run_handshake_case(peer_mode mode, int timeout_ms, bool want_ok, uint8_t want_vol,
-                               avrcp_off_reason want_reason, int *out_interleaved, int *out_post_done) {
+                               avrcp_off_reason want_reason, peer_ctx *out_ctx) {
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
         expect_true("socketpair", 0);
@@ -679,7 +755,7 @@ static void run_handshake_case(peer_mode mode, int timeout_ms, bool want_ok, uin
     (void)setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
     fcntl(sv[0], F_SETFL, O_NONBLOCK);
 
-    peer_ctx ctx = { .fd = sv[1], .mode = mode, .saw_interleaved_reply = 0, .saw_post_done_reply = 0 };
+    peer_ctx ctx = { .fd = sv[1], .mode = mode };
     pthread_t th;
     pthread_create(&th, NULL, peer_thread, &ctx);
 
@@ -697,8 +773,7 @@ static void run_handshake_case(peer_mode mode, int timeout_ms, bool want_ok, uin
         expect_u64("handshake vol", vol, want_vol);
     }
     expect_u64("handshake reason", reason, want_reason);
-    if (out_interleaved) *out_interleaved = ctx.saw_interleaved_reply;
-    if (out_post_done) *out_post_done = ctx.saw_post_done_reply;
+    if (out_ctx) *out_ctx = ctx;
 }
 
 typedef struct {
@@ -796,16 +871,30 @@ static void test_send_frame_edges(void) {
 }
 
 static void test_handshake_socketpair(void) {
-    int interleaved = 0, post_done = 0;
-    run_handshake_case(PEER_SUCCESS_INTERLEAVED, 1000, true, 0x55, AVRCP_OFF_NONE, &interleaved, &post_done);
-    expect_true("sink interleaved GetCaps got automatic reply", interleaved == 1);
-    expect_true("sink coalesced post-INTERIM command got reply", post_done == 1);
+    peer_ctx pc = {0};
+    run_handshake_case(PEER_SUCCESS_INTERLEAVED, 1000, true, 0x55, AVRCP_OFF_NONE, &pc);
+    expect_true("sink interleaved GetCaps got automatic reply", pc.saw_interleaved_reply == 1);
+    expect_true("sink coalesced post-INTERIM command got reply", pc.saw_post_done_reply == 1);
 
-    run_handshake_case(PEER_MISMATCH_TX_LABEL, 1000, true, 0x55, AVRCP_OFF_NONE, NULL, NULL);
-    run_handshake_case(PEER_NO_VOL_EVENT, 1000, false, 0, AVRCP_OFF_NO_VOL_EVENT, NULL, NULL);
-    run_handshake_case(PEER_REG_REJECTED, 1000, false, 0, AVRCP_OFF_REJECTED, NULL, NULL);
-    run_handshake_case(PEER_EOF, 1000, false, 0, AVRCP_OFF_CLOSED, NULL, NULL);
-    run_handshake_case(PEER_TIMEOUT, 30, false, 0, AVRCP_OFF_TIMEOUT, NULL, NULL);
+    run_handshake_case(PEER_MISMATCH_TX_LABEL, 1000, true, 0x55, AVRCP_OFF_NONE, NULL);
+    run_handshake_case(PEER_NO_VOL_EVENT, 1000, false, 0, AVRCP_OFF_NO_VOL_EVENT, NULL);
+    run_handshake_case(PEER_REG_REJECTED, 1000, false, 0, AVRCP_OFF_REJECTED, NULL);
+    run_handshake_case(PEER_EOF, 1000, false, 0, AVRCP_OFF_CLOSED, NULL);
+    run_handshake_case(PEER_TIMEOUT, 30, false, 0, AVRCP_OFF_TIMEOUT, NULL);
+
+    run_handshake_case(PEER_CAPS_REJECT_ONCE, 1000, true, 0x55, AVRCP_OFF_NONE, &pc);
+    expect_true("caps reject once retried with new tx_label", pc.saw_retry_new_label == 1);
+    expect_true("caps reject once waited backoff before retry", pc.retry_delay_ms >= 80ULL);
+    expect_true("sink command answered during retry backoff", pc.saw_interleaved_reply == 1);
+
+    run_handshake_case(PEER_CAPS_REJECT_TWICE, 1000, false, 0, AVRCP_OFF_REJECTED, &pc);
+    expect_u64("caps reject twice sent exactly 2 requests", (uint64_t)pc.caps_req_count, 2);
+
+    run_handshake_case(PEER_CAPS_REJECT_INVALID_PARAM, 1000, false, 0, AVRCP_OFF_REJECTED, &pc);
+    expect_u64("caps invalid param did not retry", (uint64_t)pc.caps_req_count, 1);
+
+    run_handshake_case(PEER_INTERLEAVED_TX_GAP, 1000, true, 0x55, AVRCP_OFF_NONE, &pc);
+    expect_true("handshake paced consecutive TX frames (>=15ms)", pc.tx_gap_ms >= 15ULL);
 
     // Direct avrcp_read_frames check: EAGAIN -> 0, data -> 1, EOF -> -1.
     int sv[2];
