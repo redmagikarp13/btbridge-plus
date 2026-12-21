@@ -147,7 +147,7 @@ int ldac_rtp_encode(ldac_rtp *e, const float *pcm, uint8_t *out) {
     // unreachable at this point by arithmetic, not by convention: every ladder step fits whole
     // frames into the buffer (ldacBT_api.c:232, nfrm_in_pkt = tx_size / frmlen_tx) with
     // n * frmlen_tx <= 660 < tx_size = 661, so the packet that triggers the flush always ends
-    // with nfrm_in == 0 (ldacBT_api.c:507-517) -- the FLASH branches (ldacBT_api.c:435-461 and
+    // with nfrm_in == 0 (ldacBT_api.c:605-621) -- the FLASH branches (ldacBT_api.c:435-461 and
     // :478-495) only guard a partially filled packet, which never survives this boundary.
     // Applied BEFORE the header write and the seq/timestamp/pending_frames bump so a -1 here
     // cannot discard a packet that was already stamped as emitted.

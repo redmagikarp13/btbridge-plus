@@ -209,7 +209,7 @@ static NSString *const kRateKey = @"sampleRate";
 // because [@"auto" intValue] == 0 would silently pick High (990 kbps) instead of Adaptive.
 + (BOOL)parseQualityArgument:(NSString *)arg value:(int *)outQuality {
     if (outQuality) *outQuality = 0;
-    if (!arg.length) return NO;
+    if (!arg) return NO;
     NSString *key = arg.lowercaseString;
     if ([key isEqualToString:@"auto"]) {
         if (outQuality) *outQuality = BRIDGE_QUALITY_AUTO;

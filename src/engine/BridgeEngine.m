@@ -371,11 +371,15 @@ static BOOL isBluetoothAddress(NSString *address) {
     }
     if (_autoQuality && _codec->step_quality) {
         int initKbps = _codec->step_quality(_encoder, 0);
-        if (initKbps <= 0) initKbps = ldac_abr_tier_kbps(LDAC_ABR_TIER_SQ, _rate);
+        if (initKbps <= 0) {
+            if (error) *error = engineError(@"couldn't initialize adaptive %s quality (%d Hz)", _codec->name, _rate);
+            return NO;
+        }
         atomic_store_explicit(&_abrBitrateKbps, initKbps, memory_order_relaxed);
         atomic_store_explicit(&_abrUpgrades, 0, memory_order_relaxed);
         atomic_store_explicit(&_abrDowngrades, 0, memory_order_relaxed);
         atomic_store_explicit(&_abrBackoff, 1, memory_order_relaxed);
+        atomic_store_explicit(&_abrStepFailures, 0, memory_order_relaxed);
         atomic_store_explicit(&_abrActive, true, memory_order_relaxed);
         _lastReportedAbrKbps = initKbps;
     } else {
@@ -384,6 +388,7 @@ static BOOL isBluetoothAddress(NSString *address) {
         atomic_store_explicit(&_abrUpgrades, 0, memory_order_relaxed);
         atomic_store_explicit(&_abrDowngrades, 0, memory_order_relaxed);
         atomic_store_explicit(&_abrBackoff, 0, memory_order_relaxed);
+        atomic_store_explicit(&_abrStepFailures, 0, memory_order_relaxed);
         _lastReportedAbrKbps = 0;
     }
 
@@ -535,6 +540,7 @@ static void *encoderMain(void *arg) {
     [self stopABRTimer];
     __weak BridgeEngine *weakSelf = self;
     _abrTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _work);
+    if (!_abrTimer) return;
     dispatch_source_set_timer(_abrTimer,
                               dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
                               250 * NSEC_PER_MSEC,
@@ -709,13 +715,18 @@ static void *encoderMain(void *arg) {
 
             uint64_t writeStartUs = nowUs();
             if (tx.cap_effective != 0 && tx.pending == 0 && (size_t)n != tx.cap_effective) {
+                uint64_t budget = (uint64_t)MEDIA_TX_LATENESS_BUDGET_PACKETS * periodUs;
                 uint64_t budgetLimit =
-                    deadlineUs > UINT64_MAX - periodUs ? UINT64_MAX : deadlineUs + periodUs;
+                    deadlineUs > UINT64_MAX - budget ? UINT64_MAX : deadlineUs + budget;
                 while (!atomic_load(&_stopEncoder) && !_link.interrupted) {
                     uint64_t nu = nowUs();
                     if (nu > budgetLimit) break;
                     int ready = media_tx_recap_ready(fd);
-                    if (ready != 0) break;
+                    if (ready < 0) {
+                        [self encoderFailed:@"headphones stopped accepting audio"];
+                        return;
+                    }
+                    if (ready > 0) break;
                     if (nu >= lastAcceptUs && (nu - lastAcceptUs) >= kMediaWriteStallUs) {
                         [self encoderFailed:@"headphones stopped accepting audio"];
                         return;
@@ -811,7 +822,8 @@ static void *encoderMain(void *arg) {
                     // REQ-1, so delta == 1 means exactly one tier of index movement.)
                     if (abrUpgradeBlocked && delta > 0) {
                         abr.tier += 1;
-                        abr.upgrades--;
+                        if (abr.upgrades > 0U) abr.upgrades--;
+                        abr.last_was_upgrade = 0;
                         delta = 0;
                     }
                     if (delta != 0) {
@@ -831,10 +843,6 @@ static void *encoderMain(void *arg) {
                             // explicitly anyway: never silent, never desynced. RT-safe path:
                             // atomics + one vtable query only, no NSLog/malloc/dispatch (Art. VI).
                             atomic_fetch_add_explicit(&_abrStepFailures, 1, memory_order_relaxed);
-                            static const int kLadder48[5] = {990, 660, 492, 396, 330};
-                            static const int kLadder44[5] = {909, 606, 452, 363, 303};
-                            const int *ladder =
-                                (_rate == 44100 || _rate == 88200) ? kLadder44 : kLadder48;
                             // Query the encoder's authoritative target tier. The failed step was
                             // rolled back inside ldac_rtp (target_tier = current_tier, so a
                             // pending in-flight demotion stays demoted), and step_quality(e, 0)
@@ -846,7 +854,7 @@ static void *encoderMain(void *arg) {
                             int synced = -1;
                             if (now > 0) {
                                 for (int i = 0; i < LDAC_ABR_NUM_TIERS; i++) {
-                                    if (ladder[i] == now) {
+                                    if (ldac_abr_tier_kbps(i, _rate) == now) {
                                         synced = i;
                                         break;
                                     }
@@ -1389,6 +1397,7 @@ static void onAvrcpFrame(void *ctx, const avrcp_msg *msg, const uint8_t *raw, si
     atomic_store_explicit(&_abrUpgrades, 0, memory_order_relaxed);
     atomic_store_explicit(&_abrDowngrades, 0, memory_order_relaxed);
     atomic_store_explicit(&_abrBackoff, 0, memory_order_relaxed);
+    atomic_store_explicit(&_abrStepFailures, 0, memory_order_relaxed);
     [NSUserDefaults.standardUserDefaults removeObjectForKey:kRecoveryKey];
 }
 
