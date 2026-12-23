@@ -25,6 +25,10 @@
 #include "a2dp_codec_aptx.h"
 #endif
 
+#ifdef BTBRIDGE_HAVE_EXTRA_CODECS
+extern void btbridge_register_extra_codecs(void);
+#endif
+
 static NSString *const kDeviceKey = @"deviceAddress";
 static NSString *const kCodecKey = @"codec";
 static NSString *const kQualityKey = @"quality";
@@ -68,6 +72,9 @@ static NSString *const kRateKey = @"sampleRate";
     _engine.onStateChange = ^(BridgeState state, NSString *message) {
         [weakSelf engineState:state message:message];
     };
+#ifdef BTBRIDGE_HAVE_EXTRA_CODECS
+    btbridge_register_extra_codecs();
+#endif
     [self buildMenu];
     [_engine recoverFromPreviousRun];
 
@@ -165,22 +172,34 @@ static NSString *const kRateKey = @"sampleRate";
     return rate == 96000 ? 96000 : 48000;
 }
 
++ (const a2dp_codec_vtable *)defaultExtraCodec {
+#ifdef BTBRIDGE_HAVE_EXTRA_CODECS
+    const a2dp_codec_vtable *ext = a2dp_codec_registered_at(0);
+    return (ext && ext->name && ext->name[0]) ? ext : NULL;
+#else
+    return NULL;
+#endif
+}
+
 - (NSString *)codecName {
     NSString *name = [NSUserDefaults.standardUserDefaults stringForKey:kCodecKey];
-    // No key written means the user never chose: LDAC stays the default, exactly the behavior
-    // this app had before a codec menu existed (spec 010 REQ-4). The stored value is normalised to
+    // No key written means the user never chose: use the first externally registered codec when
+    // present, otherwise LDAC stays the default (spec 010 REQ-4). The stored value is normalised to
     // lower case so a legacy or externally-written mixed-case name ("LDAC", "aptX") still drives the
     // menu checkmark and the aptX UI on the same comparison vtableForName uses (spec 010 T3 review, M-2).
-    return name.length ? name.lowercaseString : @"ldac";
+    if (name.length) return name.lowercaseString;
+    const a2dp_codec_vtable *ext = [AppDelegate defaultExtraCodec];
+    return ext ? @(ext->name).lowercaseString : @"ldac";
 }
 
 #pragma mark - Codec
 
-// name -> static vtable: the same table tools/tone.m:305-327 runs on its codec argument. "ldac"
-// is always available; "aptx" only in a binary that linked libavcodec. Checked here, before any
-// Bluetooth side effect, so an unavailable or unknown name fails without taking over the
-// headphones — and never falls back to LDAC in silence.
-+ (const a2dp_codec_vtable *)vtableForName:(NSString *)name {
+// name -> vtable: the same table tools/tone.m runs on its codec argument. "ldac" is always
+// available; "aptx" only in a binary that linked libavcodec; extra codecs only when registered
+// via BTBRIDGE_HAVE_EXTRA_CODECS. Checked here, before any Bluetooth side effect, so an
+// unavailable or unknown name fails without taking over the headphones — and never falls back
+// to LDAC in silence.
++ (const a2dp_codec_vtable *)vtableForName:(NSString *)name logFailure:(BOOL)logFailure {
     // Accept the name case-insensitively, matching the codecName getter, so an available codec is
     // never refused for spelling alone ("aptX" vs "aptx"); the refusal logs the caller's original
     // text below so a genuine typo stays visible (spec 010 T3 review, M-2).
@@ -190,12 +209,25 @@ static NSString *const kRateKey = @"sampleRate";
 #ifdef BTBRIDGE_HAVE_APTX
         return &a2dp_codec_aptx;
 #else
-        NSLog(@"BTBridge: codec \"aptx\" unavailable: build with ffmpeg (pkg-config libavcodec)");
+        if (logFailure)
+            NSLog(@"BTBridge: codec \"aptx\" unavailable: build with ffmpeg (pkg-config libavcodec)");
         return NULL;
 #endif
     }
-    NSLog(@"BTBridge: unknown codec \"%@\" (valid: ldac, aptx)", name);
+#ifdef BTBRIDGE_HAVE_EXTRA_CODECS
+    const a2dp_codec_vtable *ext = a2dp_codec_find_by_name(key.UTF8String);
+    if (ext) return ext;
+    if (logFailure)
+        NSLog(@"BTBridge: unknown codec \"%@\" (valid: ldac, aptx, or a registered codec)", name);
+#else
+    if (logFailure)
+        NSLog(@"BTBridge: unknown codec \"%@\" (valid: ldac, aptx)", name);
+#endif
     return NULL;
+}
+
++ (const a2dp_codec_vtable *)vtableForName:(NSString *)name {
+    return [self vtableForName:name logFailure:YES];
 }
 
 #if BTBRIDGE_TEST_HOOKS
@@ -279,6 +311,18 @@ static NSString *const kRateKey = @"sampleRate";
 #endif
         [_codecMenu addItem:m];
     }
+#ifdef BTBRIDGE_HAVE_EXTRA_CODECS
+    size_t extraCount = a2dp_codec_registered_count();
+    for (size_t i = 0; i < extraCount; i++) {
+        const a2dp_codec_vtable *vt = a2dp_codec_registered_at(i);
+        if (!vt || !vt->name || !vt->name[0]) continue;
+        NSString *title = @(vt->name);
+        NSMenuItem *m = [[NSMenuItem alloc] initWithTitle:title action:@selector(pickCodec:) keyEquivalent:@""];
+        m.target = self;
+        m.representedObject = title.lowercaseString;
+        [_codecMenu addItem:m];
+    }
+#endif
     codec.submenu = _codecMenu;
     [_menu addItem:codec];
 
@@ -328,11 +372,22 @@ static NSString *const kRateKey = @"sampleRate";
 - (void)refresh {
     BOOL streaming = _state == BridgeStateStreaming;
     BOOL busy = _state == BridgeStateConnecting || _state == BridgeStateStopping;
-    BOOL aptx = [self.codecName isEqualToString:@"aptx"];
+    NSString *codecName = self.codecName;
+    BOOL aptx = [codecName isEqualToString:@"aptx"];
+    const a2dp_codec_vtable *active = [AppDelegate vtableForName:codecName logFailure:NO];
+    BOOL fixedExtra = !aptx && active != NULL && active->step_quality == NULL;
     NSString *symbol = streaming ? @"headphones.circle.fill" : @"headphones";
     _item.button.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:@"BTBridge+"];
     _statusLine.title = _message;
-    _toggle.title = streaming ? @"Stop" : (aptx ? @"Start aptX" : @"Start LDAC");
+    if (streaming) {
+        _toggle.title = @"Stop";
+    } else if (aptx) {
+        _toggle.title = @"Start aptX";
+    } else if (active && active != &a2dp_codec_ldac && active->name && active->name[0]) {
+        _toggle.title = [NSString stringWithFormat:@"Start %s", active->name];
+    } else {
+        _toggle.title = @"Start LDAC";
+    }
     _toggle.enabled = !busy && (streaming || self.deviceAddress != nil);
 
     [_devicesMenu removeAllItems];
@@ -351,19 +406,33 @@ static NSString *const kRateKey = @"sampleRate";
     }
     if (!_devicesMenu.numberOfItems) [_devicesMenu addItemWithTitle:@"No paired headphones" action:nil keyEquivalent:@""];
 
-    for (NSMenuItem *m in _codecMenu.itemArray)
-        m.state = [m.representedObject isEqual:self.codecName] ? NSControlStateValueOn : NSControlStateValueOff;
+    for (NSMenuItem *m in _codecMenu.itemArray) {
+        const a2dp_codec_vtable *itemCodec = m.representedObject
+                                                 ? [AppDelegate vtableForName:m.representedObject logFailure:NO]
+                                                 : NULL;
+        BOOL match = (active != NULL && itemCodec == active) || [m.representedObject isEqual:codecName];
+        m.state = match ? NSControlStateValueOn : NSControlStateValueOff;
+    }
     // enabled is decided once in buildMenu: the aptX item of a build without libavcodec must stay
     // disabled always. Picking a codec only writes the choice — it takes effect on the next start,
     // so there is nothing to lock while streaming.
 
-    // The quality item names the active codec; aptX has no ladder, so its fixed-rate note stands
-    // in while aptX is selected (spec 010 REQ-4: the UI declares "CBR 384 kbps, no adjustment").
-    _qualityItem.title = aptx ? @"aptX Quality" : @"LDAC Quality";
-    _aptxNote.hidden = !aptx;
+    // The quality item names the active codec; aptX and fixed-rate extra codecs have no ladder,
+    // so a disabled note stands in while one is selected (spec 010 REQ-4).
+    BOOL hideLadder = aptx || fixedExtra;
+    if (aptx) {
+        _qualityItem.title = @"aptX Quality";
+        _aptxNote.title = @"aptX is fixed 384 kbps";
+    } else if (fixedExtra) {
+        _qualityItem.title = [NSString stringWithFormat:@"%s Quality", active->name];
+        _aptxNote.title = @"Fixed mode (no quality ladder)";
+    } else {
+        _qualityItem.title = @"LDAC Quality";
+    }
+    _aptxNote.hidden = !hideLadder;
     for (NSMenuItem *q in _qualityMenu.itemArray) {
         if (q == _aptxNote) continue;
-        q.hidden = aptx;
+        q.hidden = hideLadder;
         q.state = q.tag == self.quality ? NSControlStateValueOn : NSControlStateValueOff;
         q.enabled = !streaming && !busy;
     }
@@ -389,13 +458,17 @@ static NSString *const kRateKey = @"sampleRate";
 }
 
 - (void)start {
-    const a2dp_codec_vtable *codec = [AppDelegate vtableForName:self.codecName];
+    NSString *codecName = self.codecName;
+    const a2dp_codec_vtable *codec = [AppDelegate vtableForName:codecName];
     if (!codec) {
-        // The menu offers only ldac (always built) and aptx, so a NULL vtable here is the
-        // aptX-in-a-default-build refusal. Echo the same reason the disabled menu item shows
-        // (buildMenu) into the status line instead of leaving the click a silent, NSLog-only no-op;
-        // the chosen codec is still never substituted (spec 010 T3 review, M-1).
-        _message = @"Idle — aptX unavailable: build with ffmpeg (pkg-config libavcodec)";
+        if ([codecName isEqualToString:@"aptx"]) {
+            // Echo the same reason the disabled menu item shows (buildMenu) into the status line
+            // instead of leaving the click a silent, NSLog-only no-op; the chosen codec is still
+            // never substituted (spec 010 T3 review, M-1).
+            _message = @"Idle — aptX unavailable: build with ffmpeg (pkg-config libavcodec)";
+        } else {
+            _message = [NSString stringWithFormat:@"Idle — codec \"%@\" unavailable", codecName];
+        }
         [self refresh];
         return;
     }

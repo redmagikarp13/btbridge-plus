@@ -502,6 +502,7 @@ ifeq ($(HAVE_FFMPEG),1)
 	$(CC) -fsyntax-only $(OBJCFLAGS) $(INCLUDES) $(FFMPEG_CFLAGS) $(APTX_N_FLAG) $(APTX_H_FLAG) \
 		-DBTBRIDGE_HAVE_APTX=1 -Iapp app/AppDelegate.m
 endif
+	$(CC) -fsyntax-only $(OBJCFLAGS) $(INCLUDES) -DBTBRIDGE_HAVE_EXTRA_CODECS=1 -Iapp app/AppDelegate.m
 	./scripts/check-app-links.sh "$(BUILD)" $(HAVE_FFMPEG)
 	./scripts/check-golden-strings.sh
 	./$(BUILD)/test_avdtp
