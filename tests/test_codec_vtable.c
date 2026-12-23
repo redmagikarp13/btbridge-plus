@@ -60,10 +60,10 @@
 // Total assertions main() must execute, counting the self-check itself. Breakdown, so a
 // future edit knows what it is changing: check_identity 8, check_geometry 13,
 // check_matches 17, check_select_config 57, check_create_encode 8, check_step_quality 21,
-// check_registry 60, [meta] 1.
+// check_registry 65, [meta] 1.
 // The [meta] line below is what proves this number, not this comment: it compares the count
 // that actually ran against the define, and the T2 fix round caught two wrong guesses here.
-#define kExpectedAssertions 191
+#define kExpectedAssertions 196
 
 #define kSentinel 0xa5       // fills every output buffer before a call that may refuse
 #define kLenSentinel 0xa5a5u // fills *out_len before a call that may refuse
@@ -876,6 +876,38 @@ static void check_registry(void) {
     expect_long("[E] count remains 1 after same-pointer re-register", (long)a2dp_codec_registered_count(), 1);
     expect_long("[E] distinct pointer with duplicate identity is refused", a2dp_codec_register(&fakeDup), 0);
     expect_long("[E] count remains 1 after duplicate identity refusal", (long)a2dp_codec_registered_count(), 1);
+
+    {
+        // Vendor registry identity is the endpoint tuple plus the display name, so two distinct
+        // adapters may share one tuple while their names differ. An adapter with no name falls
+        // back to the tuple alone, which keeps anonymous duplicates refused.
+        a2dp_codec_vtable otherName = fake;
+        otherName.name = "Fake Other";
+        expect_true("[E] same ids with a different name register a second adapter",
+                    a2dp_codec_register(&otherName));
+        expect_long("[E] count is 2 after a different-name vendor registration",
+                    (long)a2dp_codec_registered_count(), 2);
+
+        a2dp_codec_vtable variantName = fake;
+        variantName.name = "fake-codec";
+        expect_long("[E] same ids with a normalized-variant name is refused",
+                    a2dp_codec_register(&variantName), 0);
+
+        a2dp_codec_vtable anonName = fake;
+        anonName.name = "";
+        expect_long("[E] same ids with an empty name falls back to the tuple and is refused",
+                    a2dp_codec_register(&anonName), 0);
+
+        uint8_t dupBuf[64];
+        a2dp_codec_caps dupCaps;
+        size_t dupLen = build_caps(dupBuf, sizeof dupBuf, A2DP_CODEC_VENDOR, kFakeVendorId,
+                                   kFakeCodecId, kFakeInfo, sizeof kFakeInfo);
+        (void)avdtp_parse_codec(dupBuf, dupLen, &dupCaps);
+        expect_true("[E] find_caps returns the first registered adapter for shared ids",
+                    a2dp_codec_find_caps(&dupCaps) == &fake);
+    }
+    a2dp_codec_registry_reset();
+    a2dp_codec_register(&fake);
 
     uint8_t buf[64];
     a2dp_codec_caps fakeCaps, fakeOtherCaps, ldac, sbc, aac;

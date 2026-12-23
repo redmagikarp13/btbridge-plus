@@ -26,12 +26,6 @@ bool a2dp_codec_match_ids(const a2dp_codec_vtable *vt, const a2dp_codec_caps *c)
 static const a2dp_codec_vtable *g_registry[A2DP_CODEC_REGISTRY_MAX];
 static size_t g_registry_count;
 
-static bool same_codec_identity(const a2dp_codec_vtable *a, const a2dp_codec_vtable *b) {
-    if (a->codec_type != b->codec_type) return false;
-    if (a->codec_type != A2DP_CODEC_VENDOR) return true;
-    return a->vendor_id == b->vendor_id && a->vendor_codec_id == b->vendor_codec_id;
-}
-
 static int normalize_name_char(unsigned char c) {
     if (c == '-' || c == '_') return ' ';
     return tolower(c);
@@ -45,6 +39,18 @@ static bool codec_names_equal(const char *a, const char *b) {
         b++;
     }
     return *a == '\0' && *b == '\0';
+}
+
+// Vendor identity is the endpoint tuple plus the display name: two distinct adapters may share
+// one tuple as long as their names differ. An adapter that carries no name falls back to the
+// tuple alone, so anonymous duplicates of the same endpoint stay refused.
+static bool same_codec_identity(const a2dp_codec_vtable *a, const a2dp_codec_vtable *b) {
+    if (a->codec_type != b->codec_type) return false;
+    if (a->codec_type != A2DP_CODEC_VENDOR) return true;
+    if (a->vendor_id != b->vendor_id || a->vendor_codec_id != b->vendor_codec_id) return false;
+    const bool named = a->name && a->name[0] && b->name && b->name[0];
+    if (!named) return true;
+    return codec_names_equal(a->name, b->name);
 }
 
 bool a2dp_codec_register(const a2dp_codec_vtable *codec) {
