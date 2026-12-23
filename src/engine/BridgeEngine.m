@@ -251,11 +251,15 @@ static BOOL isBluetoothAddress(NSString *address) {
             [self report:BridgeStateStreaming
                  message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · Auto (%d kbps)",
                                                     codec->name, self->_rate / 1000.0, kbps]];
-        } else {
+        } else if (codec->step_quality != NULL) {
             [self report:BridgeStateStreaming
                  message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · %@", codec->name,
                                                     self->_rate / 1000.0,
                                                     kQualityNames[self->_quality]]];
+        } else {
+            [self report:BridgeStateStreaming
+                 message:[NSString stringWithFormat:@"Streaming %s %.1f kHz", codec->name,
+                                                    self->_rate / 1000.0]];
         }
     });
 }
