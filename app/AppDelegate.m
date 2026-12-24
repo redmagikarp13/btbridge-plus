@@ -22,6 +22,8 @@
 // Same pattern as tools/tone.m:29-31 (spec 003 plan D-C'), so a machine without libavcodec still
 // builds the app, LDAC-only.
 #ifdef BTBRIDGE_HAVE_APTX
+#include <dlfcn.h>
+#include <stdlib.h>
 #include "a2dp_codec_aptx.h"
 #endif
 
@@ -194,11 +196,24 @@ static NSString *const kRateKey = @"sampleRate";
 
 #pragma mark - Codec
 
+// Runtime presence check for libavcodec. Outside BTBRIDGE_HAVE_APTX no dynamic lookup runs at all.
+// Avoids weak-symbol address comparisons (which can crash under some linking modes).
++ (BOOL)ffmpegPresent {
+#ifdef BTBRIDGE_HAVE_APTX
+#if BTBRIDGE_TEST_HOOKS
+    if (getenv("BTBRIDGE_FORCE_NO_FFMPEG") != NULL) return NO;
+#endif
+    return dlsym(RTLD_DEFAULT, "avcodec_find_encoder_by_name") != NULL;
+#else
+    return NO;
+#endif
+}
+
 // name -> vtable: the same table tools/tone.m runs on its codec argument. "ldac" is always
-// available; "aptx" only in a binary that linked libavcodec; extra codecs only when registered
-// via BTBRIDGE_HAVE_EXTRA_CODECS. Checked here, before any Bluetooth side effect, so an
-// unavailable or unknown name fails without taking over the headphones — and never falls back
-// to LDAC in silence.
+// available; "aptx" only when compiled with BTBRIDGE_HAVE_APTX and libavcodec is present at
+// runtime; extra codecs only when registered via BTBRIDGE_HAVE_EXTRA_CODECS. Checked here,
+// before any Bluetooth side effect, so an unavailable or unknown name fails without taking over
+// the headphones — and never falls back to LDAC in silence.
 + (const a2dp_codec_vtable *)vtableForName:(NSString *)name logFailure:(BOOL)logFailure {
     // Accept the name case-insensitively, matching the codecName getter, so an available codec is
     // never refused for spelling alone ("aptX" vs "aptx"); the refusal logs the caller's original
@@ -207,12 +222,11 @@ static NSString *const kRateKey = @"sampleRate";
     if ([key isEqualToString:@"ldac"]) return &a2dp_codec_ldac;
     if ([key isEqualToString:@"aptx"]) {
 #ifdef BTBRIDGE_HAVE_APTX
-        return &a2dp_codec_aptx;
-#else
+        if ([self ffmpegPresent]) return &a2dp_codec_aptx;
+#endif
         if (logFailure)
             NSLog(@"BTBridge: codec \"aptx\" unavailable: build with ffmpeg (pkg-config libavcodec)");
         return NULL;
-#endif
     }
 #ifdef BTBRIDGE_HAVE_EXTRA_CODECS
     const a2dp_codec_vtable *ext = a2dp_codec_find_by_name(key.UTF8String);
@@ -292,13 +306,12 @@ static NSString *const kRateKey = @"sampleRate";
         NSMenuItem *m = [[NSMenuItem alloc] initWithTitle:codecTitles[i] action:@selector(pickCodec:) keyEquivalent:@""];
         m.target = self;
         m.representedObject = codecNames[i];
-#ifndef BTBRIDGE_HAVE_APTX
-        if (i == 1) {
-            // Without libavcodec the aptX item is added disabled with the reason line under it,
-            // never dropped: the user sees the option exists and why this binary cannot offer it
-            // (spec 010 REQ-4/REQ-6, mirroring the tone's refusal that names pkg-config).
-            // NSMenuItem.subtitle would fit better but needs macOS 14.4 (MIN_MACOS is 14.2), so
-            // the reason is a second disabled item.
+        if (i == 1 && ![AppDelegate ffmpegPresent]) {
+            // Without libavcodec (build-time or runtime) the aptX item is added disabled with the
+            // reason line under it, never dropped: the user sees the option exists and why this
+            // binary cannot offer it (spec 010 REQ-4/REQ-6, mirroring the tone's refusal that
+            // names pkg-config). NSMenuItem.subtitle would fit better but needs macOS 14.4
+            // (MIN_MACOS is 14.2), so the reason is a second disabled item.
             m.enabled = NO;
             [_codecMenu addItem:m];
             NSMenuItem *why = [[NSMenuItem alloc] initWithTitle:@"aptX unavailable: build with ffmpeg (pkg-config libavcodec)"
@@ -308,7 +321,6 @@ static NSString *const kRateKey = @"sampleRate";
             [_codecMenu addItem:why];
             continue;
         }
-#endif
         [_codecMenu addItem:m];
     }
 #ifdef BTBRIDGE_HAVE_EXTRA_CODECS
@@ -376,6 +388,7 @@ static NSString *const kRateKey = @"sampleRate";
     BOOL aptx = [codecName isEqualToString:@"aptx"];
     const a2dp_codec_vtable *active = [AppDelegate vtableForName:codecName logFailure:NO];
     BOOL fixedExtra = !aptx && active != NULL && active->step_quality == NULL;
+    BOOL allows96k = !aptx && (active == NULL || active == &a2dp_codec_ldac);
     NSString *symbol = streaming ? @"headphones.circle.fill" : @"headphones";
     _item.button.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:@"BTBridge+"];
     _statusLine.title = _message;
@@ -438,11 +451,9 @@ static NSString *const kRateKey = @"sampleRate";
     }
     for (NSMenuItem *r in _rateMenu.itemArray) {
         r.state = r.tag == self.sampleRate ? NSControlStateValueOn : NSControlStateValueOff;
-        // aptX classic has no 96 kHz mode (src/codec/aptx_rtp.h:54, APTX_CFG_MASK 0x32 = stereo |
-        // 48k | 44.1k). The UI never offers the pair the link would refuse with
-        // "aptX has no 96000 Hz mode" (src/bluetooth/A2DPLink.m:299-301); the engine stays
-        // codec-agnostic and owns no rate list (spec 010 REQ-4).
-        r.enabled = !streaming && !busy && !(aptx && r.tag == 96000);
+        // aptX classic and non-LDAC extra codecs do not offer 96 kHz; keeping !aptx ensures the
+        // guard holds even when vtableForName:@"aptx" returns NULL without FFmpeg (spec 010 REQ-4).
+        r.enabled = !streaming && !busy && (r.tag != 96000 || allows96k);
     }
 }
 
@@ -482,10 +493,13 @@ static NSString *const kRateKey = @"sampleRate";
 
 - (void)pickCodec:(NSMenuItem *)sender {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    [defaults setObject:sender.representedObject forKey:kCodecKey];
-    if ([sender.representedObject isEqualToString:@"aptx"] && self.sampleRate == 96000) {
-        // aptX classic has no 96 kHz mode, so picking the codec also moves the saved rate to the
-        // one both support: the UI owns the (codec, rate) pair, not the engine (spec 010 REQ-4).
+    NSString *picked = sender.representedObject;
+    [defaults setObject:picked forKey:kCodecKey];
+    const a2dp_codec_vtable *vt = [AppDelegate vtableForName:picked logFailure:NO];
+    BOOL allows96k = ![picked.lowercaseString isEqualToString:@"aptx"] && (vt == NULL || vt == &a2dp_codec_ldac);
+    if (!allows96k && self.sampleRate == 96000) {
+        // Active codecs without 96 kHz support (including aptX even when unavailable) clamp the
+        // saved rate to 48 kHz: the UI owns the (codec, rate) pair, not the engine (spec 010 REQ-4).
         [defaults setInteger:48000 forKey:kRateKey];
     }
     [self refresh];
