@@ -1582,9 +1582,11 @@ static void onAvrcpFrame(void *ctx, const avrcp_msg *msg, const uint8_t *raw, si
 - (BridgeTxCounters)txCounters {
     return (BridgeTxCounters){
         .packets = atomic_load_explicit(&_packets, memory_order_relaxed),
+        .bytes = atomic_load_explicit(&_bytes, memory_order_relaxed),
         .droppedLate = atomic_load_explicit(&_droppedLate, memory_order_relaxed),
         .eagain = atomic_load_explicit(&_eagain, memory_order_relaxed),
         .splits = atomic_load_explicit(&_splits, memory_order_relaxed),
+        .abrBitrateKbps = atomic_load_explicit(&_abrBitrateKbps, memory_order_relaxed),
     };
 }
 

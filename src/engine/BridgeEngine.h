@@ -18,9 +18,11 @@ typedef NS_ENUM(NSInteger, BridgeState) {
 
 typedef struct {
     uint64_t packets;
+    uint64_t bytes;
     uint64_t droppedLate;
     uint64_t eagain;
     uint64_t splits;
+    int abrBitrateKbps;
 } BridgeTxCounters;
 
 @interface BridgeEngine : NSObject

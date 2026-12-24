@@ -11,6 +11,8 @@
 
 #import "AppDelegate.h"
 
+#include <mach/mach_time.h>
+
 #import <IOBluetooth/IOBluetooth.h>
 
 #import "BridgeEngine.h"
@@ -36,10 +38,22 @@ static NSString *const kDeviceKey = @"deviceAddress";
 static NSString *const kCodecKey = @"codec";
 static NSString *const kQualityKey = @"quality";
 static NSString *const kRateKey = @"sampleRate";
+static NSString *const kShowBitrateKey = @"showBitrateInMenuBar";
 static NSString *const kTxMeterIdleTitle = @"TX Mac→BT: — (não mede RF)";
 static NSString *const kSwitchingCodecMessage = @"Switching codec…";
 // Mirrors the retry settle window in BridgeEngine.m:328 (usleep(800 * 1000)).
 static const uint64_t kCodecSwitchSettleMs = 800;
+static const uint64_t kMacCodecProbeCooldownUs = 15000000ULL;
+
+static uint64_t monotonicNowUs(void) {
+    static mach_timebase_info_data_t tb;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        mach_timebase_info(&tb);
+    });
+    if (tb.denom == 0) return 0;
+    return (uint64_t)(((__uint128_t)mach_absolute_time() * tb.numer) / tb.denom / 1000U);
+}
 
 @interface AppDelegate () <NSMenuDelegate>
 @end
@@ -49,6 +63,7 @@ static const uint64_t kCodecSwitchSettleMs = 800;
     NSMenu *_menu;
     NSMenuItem *_statusLine;
     NSMenuItem *_txMeterLine;
+    NSMenuItem *_showBitrateItem;
     NSMenuItem *_toggle;
     NSMenu *_devicesMenu;
     NSMenu *_codecMenu;
@@ -65,6 +80,12 @@ static const uint64_t kCodecSwitchSettleMs = 800;
     NSTimer *_txTimer;
     tx_meter_counters _lastTxCounters;
     BOOL _hasLastTxCounters;
+    uint64_t _lastTxTickUs;
+    int _lastBarAbrKbps;
+    NSString *_lastBarTitle;
+    NSString *_macCodecLabel;
+    BOOL _macCodecProbeRunning;
+    uint64_t _lastMacCodecProbeUs;
     BOOL _pendingRestart;
     uint64_t _restartToken;
 }
@@ -91,6 +112,7 @@ static const uint64_t kCodecSwitchSettleMs = 800;
 #endif
     [self buildMenu];
     [_engine recoverFromPreviousRun];
+    [self scheduleMacCodecProbeForce:YES];
 
     // The Bluetooth link doesn't survive sleep; hand the headphones back cleanly first.
     // Blocking here is intended: macOS waits (up to ~30 s) for this handler to return.
@@ -222,6 +244,29 @@ static const uint64_t kCodecSwitchSettleMs = 800;
     return rate == 96000 ? 96000 : 48000;
 }
 
+- (BOOL)showBitrateInMenuBar {
+    NSNumber *raw = [NSUserDefaults.standardUserDefaults objectForKey:kShowBitrateKey];
+    if (!raw || ![raw isKindOfClass:NSNumber.class]) return YES;
+    return raw.boolValue;
+}
+
+- (void)toggleShowBitrate:(NSMenuItem *)sender {
+    BOOL next = !self.showBitrateInMenuBar;
+    [NSUserDefaults.standardUserDefaults setBool:next forKey:kShowBitrateKey];
+    [self refresh];
+}
+
+- (BOOL)hasConnectedAudioDevice {
+    NSString *selected = self.deviceAddress;
+    for (IOBluetoothDevice *d in IOBluetoothDevice.pairedDevices) {
+        if (d.deviceClassMajor != kBluetoothDeviceClassMajorAudio) continue;
+        if (!d.isConnected) continue;
+        if (!selected.length) return YES;
+        if ([d.addressString caseInsensitiveCompare:selected] == NSOrderedSame) return YES;
+    }
+    return NO;
+}
+
 + (const a2dp_codec_vtable *)defaultExtraCodec {
 #ifdef BTBRIDGE_HAVE_EXTRA_CODECS
     const a2dp_codec_vtable *ext = a2dp_codec_registered_at(0);
@@ -339,6 +384,11 @@ static const uint64_t kCodecSwitchSettleMs = 800;
     _txMeterLine = [[NSMenuItem alloc] initWithTitle:kTxMeterIdleTitle action:nil keyEquivalent:@""];
     _txMeterLine.enabled = NO;
     [_menu addItem:_txMeterLine];
+    _showBitrateItem = [[NSMenuItem alloc] initWithTitle:@"Show bitrate in menu bar"
+                                                  action:@selector(toggleShowBitrate:)
+                                           keyEquivalent:@""];
+    _showBitrateItem.target = self;
+    [_menu addItem:_showBitrateItem];
     [_menu addItem:NSMenuItem.separatorItem];
 
     _toggle = [[NSMenuItem alloc] initWithTitle:@"" action:@selector(toggle:) keyEquivalent:@""];
@@ -439,12 +489,18 @@ static const uint64_t kCodecSwitchSettleMs = 800;
 }
 
 - (void)menuNeedsUpdate:(NSMenu *)menu {
+    [self scheduleMacCodecProbeForce:NO];
     [self refresh];
 }
 
 - (void)refresh {
     BOOL streaming = _state == BridgeStateStreaming;
     BOOL busy = _state == BridgeStateConnecting || _state == BridgeStateStopping;
+    BOOL showBitrate = self.showBitrateInMenuBar;
+    BOOL audioConnected = [self hasConnectedAudioDevice];
+    if (_state == BridgeStateIdle && !audioConnected) {
+        _macCodecLabel = nil;
+    }
     NSString *codecName = self.codecName;
     BOOL aptx = [codecName isEqualToString:@"aptx"];
     const a2dp_codec_vtable *active = [AppDelegate vtableForName:codecName logFailure:NO];
@@ -452,6 +508,16 @@ static const uint64_t kCodecSwitchSettleMs = 800;
     BOOL allows96k = !aptx && (active == NULL || active == &a2dp_codec_ldac);
     NSString *symbol = streaming ? @"headphones.circle.fill" : @"headphones";
     _item.button.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:@"BTBridge+"];
+    if (!showBitrate) {
+        _item.button.title = @"";
+    } else if (streaming) {
+        _item.button.title = _lastBarTitle.length ? _lastBarTitle : @"";
+    } else if (_state == BridgeStateIdle && audioConnected && _macCodecLabel.length) {
+        _item.button.title = [@" " stringByAppendingString:_macCodecLabel];
+    } else {
+        _item.button.title = @"";
+    }
+    _showBitrateItem.state = showBitrate ? NSControlStateValueOn : NSControlStateValueOff;
     _statusLine.title = _message;
     if (streaming) {
         _toggle.title = @"Stop";
@@ -532,6 +598,7 @@ static const uint64_t kCodecSwitchSettleMs = 800;
         .dropped_late = c.droppedLate,
         .eagain = c.eagain,
         .splits = c.splits,
+        .bytes = c.bytes,
     };
 }
 
@@ -539,6 +606,9 @@ static const uint64_t kCodecSwitchSettleMs = 800;
     if (_txTimer) return;
     _lastTxCounters = [self readTxMeterCounters];
     _hasLastTxCounters = YES;
+    _lastTxTickUs = monotonicNowUs();
+    _lastBarAbrKbps = 0;
+    _lastBarTitle = @"";
     __weak AppDelegate *weakSelf = self;
     _txTimer = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
         [weakSelf updateTxMeter];
@@ -550,24 +620,138 @@ static const uint64_t kCodecSwitchSettleMs = 800;
     [_txTimer invalidate];
     _txTimer = nil;
     _hasLastTxCounters = NO;
+    _lastTxTickUs = 0;
+    _lastBarAbrKbps = 0;
+    _lastBarTitle = nil;
 }
 
 - (void)updateTxMeter {
-    tx_meter_counters cur = [self readTxMeterCounters];
+    uint64_t nowUs = monotonicNowUs();
+    uint64_t elapsedMs = (_hasLastTxCounters && _lastTxTickUs > 0 && nowUs > _lastTxTickUs)
+                             ? (nowUs - _lastTxTickUs) / 1000ULL
+                             : 0;
+    _lastTxTickUs = nowUs;
+
+    BridgeTxCounters c = [_engine txCounters];
+    tx_meter_counters cur = {
+        .packets = c.packets,
+        .dropped_late = c.droppedLate,
+        .eagain = c.eagain,
+        .splits = c.splits,
+        .bytes = c.bytes,
+    };
     tx_meter_counters win = _hasLastTxCounters ? tx_meter_delta(cur, _lastTxCounters) : cur;
     _lastTxCounters = cur;
     _hasLastTxCounters = YES;
+
     char buf[256];
-    tx_meter_format(buf, sizeof(buf), win, cur);
+    tx_meter_format_ex(buf, sizeof(buf), win, cur, elapsedMs, c.abrBitrateKbps);
     _txMeterLine.title = @(buf);
+
+    uint64_t wireKbps = tx_meter_wire_kbps(win.bytes, elapsedMs);
+    char barBuf[32];
+    tx_meter_format_bar_title(barBuf, sizeof(barBuf), c.abrBitrateKbps, wireKbps);
+    _lastBarTitle = barBuf[0] ? @(barBuf) : @"";
+    if (!self.showBitrateInMenuBar) {
+        _item.button.title = @"";
+    } else if (_state == BridgeStateStreaming) {
+        _item.button.title = _lastBarTitle;
+    }
+
+    if (c.abrBitrateKbps > 0 && c.abrBitrateKbps != _lastBarAbrKbps) {
+        _lastBarAbrKbps = c.abrBitrateKbps;
+        NSRange r = [_message rangeOfString:@"Auto ("];
+        if (r.location != NSNotFound) {
+            NSRange tail = NSMakeRange(r.location, _message.length - r.location);
+            NSRange end = [_message rangeOfString:@"kbps)" options:0 range:tail];
+            if (end.location != NSNotFound) {
+                NSRange span = NSMakeRange(r.location, NSMaxRange(end) - r.location);
+                NSString *replacement = [NSString stringWithFormat:@"Auto (%d kbps)", c.abrBitrateKbps];
+                _message = [_message stringByReplacingCharactersInRange:span withString:replacement];
+                _statusLine.title = _message;
+            }
+        }
+    }
+}
+
+- (void)scheduleMacCodecProbeForce:(BOOL)force {
+    if (_state != BridgeStateIdle || _macCodecProbeRunning) return;
+    uint64_t nowUs = monotonicNowUs();
+    if (!force && _lastMacCodecProbeUs != 0 && nowUs > _lastMacCodecProbeUs &&
+        (nowUs - _lastMacCodecProbeUs) < kMacCodecProbeCooldownUs) {
+        return;
+    }
+    if (![self hasConnectedAudioDevice]) {
+        _macCodecLabel = nil;
+        if ([_message hasPrefix:@"Idle · macOS:"]) _message = @"Idle";
+        _item.button.title = @"";
+        return;
+    }
+    _macCodecProbeRunning = YES;
+    _lastMacCodecProbeUs = nowUs;
+    __weak AppDelegate *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        char parsed[32] = {0};
+        int ok = 0;
+        @try {
+            NSTask *task = [NSTask new];
+            task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/log"];
+            task.arguments = @[
+                @"show", @"--last", @"2h", @"--predicate",
+                @"process == \"bluetoothd\" AND category == \"Server.A2DP\" AND eventMessage CONTAINS \"A2DP configured\"",
+                @"--style", @"compact",
+            ];
+            NSPipe *pipe = [NSPipe pipe];
+            task.standardOutput = pipe;
+            task.standardError = [NSFileHandle fileHandleWithNullDevice];
+            NSError *err = nil;
+            if ([task launchAndReturnError:&err]) {
+                NSData *data = [[pipe fileHandleForReading] readDataToEndOfFile];
+                [task waitUntilExit];
+                if (task.terminationStatus == 0 && data.length > 0) {
+                    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                    if (text.length > 0) {
+                        ok = tx_meter_parse_macos_a2dp_codec(text.UTF8String, parsed, sizeof(parsed));
+                    }
+                }
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+            ok = 0;
+        }
+        NSString *label = ok ? @(parsed) : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AppDelegate *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf->_macCodecProbeRunning = NO;
+            if (strongSelf->_state != BridgeStateIdle) return;
+            if (![strongSelf hasConnectedAudioDevice]) {
+                strongSelf->_macCodecLabel = nil;
+            } else {
+                strongSelf->_macCodecLabel = label;
+            }
+            if (strongSelf->_macCodecLabel.length) {
+                if ([strongSelf->_message isEqualToString:@"Idle"] ||
+                    [strongSelf->_message hasPrefix:@"Idle · macOS:"]) {
+                    strongSelf->_message =
+                        [NSString stringWithFormat:@"Idle · macOS: %@", strongSelf->_macCodecLabel];
+                }
+            } else if ([strongSelf->_message hasPrefix:@"Idle · macOS:"]) {
+                strongSelf->_message = @"Idle";
+            }
+            [strongSelf refresh];
+        });
+    });
 }
 
 - (void)engineState:(BridgeState)state message:(NSString *)message {
+    BridgeState prevState = _state;
     if (state == BridgeStateIdle && _pendingRestart) {
         _pendingRestart = NO;
         uint64_t token = _restartToken;
         _state = state;
         _message = kSwitchingCodecMessage;
+        _macCodecLabel = nil;
         [self stopTxTimer];
         _txMeterLine.title = kTxMeterIdleTitle;
         [self refresh];
@@ -590,12 +774,27 @@ static const uint64_t kCodecSwitchSettleMs = 800;
     _state = state;
     _message = message;
     if (state == BridgeStateStreaming) {
+        _macCodecLabel = nil;
         [self startTxTimer];
     } else {
         [self stopTxTimer];
         _txMeterLine.title = kTxMeterIdleTitle;
+        if (state != BridgeStateIdle) {
+            _macCodecLabel = nil;
+        }
     }
     [self refresh];
+    if (state == BridgeStateIdle &&
+        (prevState == BridgeStateStreaming || prevState == BridgeStateStopping) &&
+        !_pendingRestart) {
+        __weak AppDelegate *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+                           AppDelegate *strongSelf = weakSelf;
+                           if (!strongSelf || strongSelf->_state != BridgeStateIdle) return;
+                           [strongSelf scheduleMacCodecProbeForce:YES];
+                       });
+    }
 }
 
 - (void)toggle:(id)sender {
