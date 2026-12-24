@@ -59,8 +59,11 @@ typedef enum {
 // body the typedef name is not in scope yet, only `struct a2dp_codec_vtable` is.
 typedef struct a2dp_codec_vtable {
     // --- identity -------------------------------------------------------
-    // Display name ("LDAC"). Diagnostic use only: nothing here decides from it, so a
-    // renaming in avdtp.c's a2dp_codec_name() cannot change which endpoint is picked.
+    // Display name ("LDAC"). Endpoint selection (matches) ignores it, so a renaming in
+    // avdtp.c's a2dp_codec_name() cannot change which endpoint is picked; however,
+    // a2dp_codec_register() compares the normalized name (when both adapters are named)
+    // to decide acceptance/coexistence of vendor adapters sharing the same
+    // (codec_type, vendor_id, vendor_codec_id) tuple.
     const char *name;
     // AVDTP media codec type: A2DP_CODEC_SBC / _AAC / _VENDOR (src/bluetooth/avdtp.h:41-45).
     uint8_t codec_type;

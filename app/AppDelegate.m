@@ -322,6 +322,8 @@ static const uint64_t kCodecSwitchSettleMs = 800;
 - (void)buildMenu {
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     _menu = [NSMenu new];
+    // AppKit re-enables items with non-nil action unless autoenablesItems is NO (no validateMenuItem:).
+    _menu.autoenablesItems = NO;
     _menu.delegate = self;
 
     _statusLine = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
@@ -338,6 +340,7 @@ static const uint64_t kCodecSwitchSettleMs = 800;
 
     NSMenuItem *devices = [[NSMenuItem alloc] initWithTitle:@"Headphones" action:nil keyEquivalent:@""];
     _devicesMenu = [NSMenu new];
+    _devicesMenu.autoenablesItems = NO;
     devices.submenu = _devicesMenu;
     [_menu addItem:devices];
 
@@ -390,6 +393,7 @@ static const uint64_t kCodecSwitchSettleMs = 800;
     NSMenuItem *quality = [[NSMenuItem alloc] initWithTitle:@"LDAC Quality" action:nil keyEquivalent:@""];
     _qualityItem = quality;
     _qualityMenu = [NSMenu new];
+    _qualityMenu.autoenablesItems = NO;
     // aptX has no quality ladder: this disabled line replaces it while aptX is selected,
     // mirroring the notice tone prints (tools/tone.m:315-316; spec 003 E3: CBR 384 kbps fixed).
     _aptxNote = [[NSMenuItem alloc] initWithTitle:@"aptX is fixed 384 kbps" action:nil keyEquivalent:@""];
@@ -467,7 +471,10 @@ static const uint64_t kCodecSwitchSettleMs = 800;
         mi.enabled = !streaming && !busy;
         [_devicesMenu addItem:mi];
     }
-    if (!_devicesMenu.numberOfItems) [_devicesMenu addItemWithTitle:@"No paired headphones" action:nil keyEquivalent:@""];
+    if (!_devicesMenu.numberOfItems) {
+        NSMenuItem *none = [_devicesMenu addItemWithTitle:@"No paired headphones" action:nil keyEquivalent:@""];
+        none.enabled = NO;
+    }
 
     for (NSMenuItem *m in _codecMenu.itemArray) {
         const a2dp_codec_vtable *itemCodec = m.representedObject
