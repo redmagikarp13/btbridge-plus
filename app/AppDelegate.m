@@ -14,6 +14,7 @@
 #include <mach/mach_time.h>
 #include <stdatomic.h>
 
+#import <CoreAudio/CoreAudio.h>
 #import <IOBluetooth/IOBluetooth.h>
 
 #import "BridgeEngine.h"
@@ -296,17 +297,78 @@ static uint64_t monotonicNowUs(void) {
 }
 
 - (BOOL)hasConnectedAudioDevice {
+    AudioObjectPropertyAddress devsAddr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &devsAddr, 0, NULL, &size) != noErr ||
+        size < sizeof(AudioDeviceID)) {
+        return NO;
+    }
+    AudioDeviceID *devs = (AudioDeviceID *)malloc(size);
+    if (!devs) return NO;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &devsAddr, 0, NULL, &size, devs) != noErr) {
+        free(devs);
+        return NO;
+    }
+
     NSString *selected = self.deviceAddress;
     NSString *selectedNorm = selected.length ? normalizeBluetoothAddress(selected) : nil;
-    for (IOBluetoothDevice *d in IOBluetoothDevice.pairedDevices) {
-        if (d.deviceClassMajor != kBluetoothDeviceClassMajorAudio) continue;
-        if (!d.isConnected) continue;
-        if (!selectedNorm.length) return YES;
-        if (d.addressString.length &&
-            [normalizeBluetoothAddress(d.addressString) isEqualToString:selectedNorm]) {
+    UInt32 count = size / (UInt32)sizeof(AudioDeviceID);
+    AudioObjectPropertyAddress transportAddr = {
+        kAudioDevicePropertyTransportType,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    AudioObjectPropertyAddress outStreamsAddr = {
+        kAudioDevicePropertyStreams,
+        kAudioObjectPropertyScopeOutput,
+        kAudioObjectPropertyElementMain,
+    };
+    AudioObjectPropertyAddress uidAddr = {
+        kAudioDevicePropertyDeviceUID,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+
+    for (UInt32 i = 0; i < count; i++) {
+        AudioDeviceID dev = devs[i];
+        UInt32 transport = 0;
+        UInt32 tSize = sizeof(transport);
+        if (AudioObjectGetPropertyData(dev, &transportAddr, 0, NULL, &tSize, &transport) != noErr ||
+            transport != kAudioDeviceTransportTypeBluetooth) {
+            continue;
+        }
+        UInt32 outSize = 0;
+        if (AudioObjectGetPropertyDataSize(dev, &outStreamsAddr, 0, NULL, &outSize) != noErr ||
+            outSize / sizeof(AudioStreamID) == 0) {
+            continue;
+        }
+        if (!selectedNorm.length) {
+            free(devs);
             return YES;
         }
+        CFStringRef uid = NULL;
+        UInt32 uidSize = sizeof(uid);
+        if (AudioObjectGetPropertyData(dev, &uidAddr, 0, NULL, &uidSize, &uid) == noErr && uid) {
+            NSString *uidStr = (__bridge NSString *)uid;
+            BOOL matched = NO;
+            if (uidStr.length >= selectedNorm.length) {
+                NSString *prefix = [uidStr substringToIndex:selectedNorm.length];
+                BOOL atBoundary = (uidStr.length == selectedNorm.length) ||
+                                  ([uidStr characterAtIndex:selectedNorm.length] == ':');
+                matched = atBoundary && [normalizeBluetoothAddress(prefix) isEqualToString:selectedNorm];
+            }
+            CFRelease(uid);
+            if (matched) {
+                free(devs);
+                return YES;
+            }
+        }
     }
+    free(devs);
     return NO;
 }
 
