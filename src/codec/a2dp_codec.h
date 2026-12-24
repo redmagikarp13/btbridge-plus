@@ -159,10 +159,13 @@ typedef struct a2dp_codec_vtable {
     int (*step_quality)(a2dp_codec *e, int steps);
     // Optional dynamic PCM frame count for the next encode() call; NULL for fixed-frame codecs.
     // REAL-TIME CONTEXT: called from the pacing loop (constitution Art. VI) — must not
-    // allocate, block, log or take a lock.
+    // allocate, block, log or take a lock. Must be pure/idempotent between encode() calls:
+    // the engine may query it more than once without an intervening encode() (for example
+    // after a buffering return or between outer-loop iterations).
     // When non-NULL, `frames_per_call` is the maximum buffer capacity allocated by the engine,
-    // and this callback returns the samples per channel to pass into the next encode() call
-    // (must be in [1, frames_per_call]; anything outside that range is treated as a hard stop).
+    // this callback returns the samples per channel to pass into the next encode() call
+    // (must be in [1, frames_per_call]; anything outside that range is treated as a hard stop),
+    // and encode() must read only 2 * frames_for_next(e) floats from `pcm` (never 2 * frames_per_call).
     int (*frames_for_next)(a2dp_codec *e);
 } a2dp_codec_vtable;
 

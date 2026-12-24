@@ -229,8 +229,9 @@ static BOOL isBluetoothAddress(NSString *address) {
         }
         self->_codec = codec;
         if (codec != &a2dp_codec_ldac && codec->step_quality != NULL) {
+            // External auto-ABR codecs do not use LDAC's tier index (0/1/2/4).
             self->_autoQuality = YES;
-            self->_quality = 1;
+            self->_quality = BRIDGE_QUALITY_AUTO;
         } else if (quality == BRIDGE_QUALITY_AUTO && codec->step_quality != NULL) {
             self->_autoQuality = YES;
             self->_quality = 1; // SQ initial tier
@@ -622,9 +623,16 @@ static void *encoderMain(void *arg) {
 //  - the tap only delivers audio while something is playing, and the headphones
 //    need a continuous stream, so gaps are filled with silence.
 // Captured audio is played kJitterSeconds behind capture to absorb callback jitter.
+static inline int queryCallFrames(int (*framesForNext)(a2dp_codec *), a2dp_codec *encoder,
+                                  int maxFrames) {
+    if (!framesForNext) return maxFrames;
+    int n = framesForNext(encoder);
+    return (n >= 1 && n <= maxFrames) ? n : -1;
+}
+
 // The loop is codec-agnostic: the buffers and catch-up window come from the vtable geometry
-// cached at start, no vtable field is read here, and the body does no allocation, logging or
-// locking.
+// cached at start, frames_for_next is cached once before entering the loop, and the body does
+// no allocation, logging or locking.
 - (void)encodeLoop {
     const int frames = _framesPerCall; // cached geometry (max capacity), read once; not from the vtable
     int (*const framesForNext)(a2dp_codec *) = _codec->frames_for_next;
@@ -667,14 +675,11 @@ static void *encoderMain(void *arg) {
     uint64_t winMaxStallUs = 0;
 
     while (!atomic_load(&_stopEncoder) && !_link.interrupted) {
-        int callFrames = frames;
-        if (framesForNext) {
-            callFrames = framesForNext(_encoder);
-            if (callFrames < 1 || callFrames > frames) {
-                [self encoderFailed:[NSString stringWithFormat:@"%s encoder reported invalid frame count",
-                                                               _codec->name]];
-                return;
-            }
+        int callFrames = queryCallFrames(framesForNext, _encoder, frames);
+        if (callFrames < 0) {
+            [self encoderFailed:[NSString stringWithFormat:@"%s encoder reported invalid frame count",
+                                                           _codec->name]];
+            return;
         }
         uint64_t loopNowUs = nowUs();
         uint64_t elapsedUs = loopNowUs > t0Us ? loopNowUs - t0Us : 0;
@@ -716,13 +721,11 @@ static void *encoderMain(void *arg) {
                 return;
             }
             if (n == 0) {
-                if (framesForNext) {
-                    callFrames = framesForNext(_encoder);
-                    if (callFrames < 1 || callFrames > frames) {
-                        [self encoderFailed:[NSString stringWithFormat:@"%s encoder reported invalid frame count",
-                                                                       _codec->name]];
-                        return;
-                    }
+                callFrames = queryCallFrames(framesForNext, _encoder, frames);
+                if (callFrames < 0) {
+                    [self encoderFailed:[NSString stringWithFormat:@"%s encoder reported invalid frame count",
+                                                                   _codec->name]];
+                    return;
                 }
                 continue; // still buffering; counters keep accumulating
             }
@@ -889,13 +892,13 @@ static void *encoderMain(void *arg) {
                             atomic_store_explicit(&_abrBackoff, (uint32_t)abr.penalty,
                                                   memory_order_relaxed);
                         } else {
-                            // step_quality failing here is structurally improbable: ldac_rtp's
-                            // apply_target_tier only returns -1 if libldac's EQMID ladder table
-                            // diverged from ours (src/codec/ldac_rtp.c:100-114). Handle it
-                            // explicitly anyway: never silent, never desynced. RT-safe path:
-                            // atomics + one vtable query only, no NSLog/malloc/dispatch (Art. VI).
+                            // Never silent, never desynced. RT-safe path: atomics + one vtable
+                            // query only, no NSLog/malloc/dispatch (Art. VI).
                             atomic_fetch_add_explicit(&_abrStepFailures, 1, memory_order_relaxed);
                             if (_codec == &a2dp_codec_ldac) {
+                                // step_quality failing here is structurally improbable: ldac_rtp's
+                                // apply_target_tier only returns -1 if libldac's EQMID ladder table
+                                // diverged from ours (src/codec/ldac_rtp.c:100-114).
                                 // Query the encoder's authoritative target tier. The failed step was
                                 // rolled back inside ldac_rtp (target_tier = current_tier, so a
                                 // pending in-flight demotion stays demoted), and step_quality(e, 0)
@@ -952,8 +955,13 @@ static void *encoderMain(void *arg) {
                                 }
                             } else {
                                 // Non-LDAC codecs use their own bitrate scale; restore abrBefore,
-                                // query current target bitrate and latch upgrades off (RT-safe).
+                                // clear streaks to avoid immediate re-trigger, query current target
+                                // bitrate and latch upgrades off (RT-safe).
                                 abr = abrBefore;
+                                abr.clean_streak = 0U;
+                                abr.steady_windows = 0U;
+                                abr.light_pressure_streak = 0U;
+                                abr.last_was_upgrade = 0;
                                 int now = _codec->step_quality(_encoder, 0);
                                 if (now > 0) {
                                     atomic_store_explicit(&_abrBitrateKbps, now,
@@ -970,13 +978,11 @@ static void *encoderMain(void *arg) {
                     }
                 }
             }
-            if (framesForNext) {
-                callFrames = framesForNext(_encoder);
-                if (callFrames < 1 || callFrames > frames) {
-                    [self encoderFailed:[NSString stringWithFormat:@"%s encoder reported invalid frame count",
-                                                                   _codec->name]];
-                    return;
-                }
+            callFrames = queryCallFrames(framesForNext, _encoder, frames);
+            if (callFrames < 0) {
+                [self encoderFailed:[NSString stringWithFormat:@"%s encoder reported invalid frame count",
+                                                               _codec->name]];
+                return;
             }
         }
         usleep(500);

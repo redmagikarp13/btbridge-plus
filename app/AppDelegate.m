@@ -146,8 +146,12 @@ static const uint64_t kCodecSwitchSettleMs = 800;
     // Bluetooth — and never silently mapped to a default (spec 015 REQ-4, Art. VI). "auto"/"3" reach
     // the engine as BRIDGE_QUALITY_AUTO rather than intValue's 0 = High.
     NSString *q = [self argument:@"--quality"];
-    if (q && ![AppDelegate parseQualityArgument:q value:&quality]) return;
-    if (!q && codec != &a2dp_codec_ldac && codec->step_quality != NULL) quality = BRIDGE_QUALITY_AUTO;
+    if (codec != &a2dp_codec_ldac && codec->step_quality != NULL) {
+        if (q) NSLog(@"BTBridge: ignoring --quality \"%@\" for auto codec \"%s\"", q, codec->name);
+        quality = BRIDGE_QUALITY_AUTO;
+    } else if (q && ![AppDelegate parseQualityArgument:q value:&quality]) {
+        return;
+    }
 #else
     if (codec != &a2dp_codec_ldac && codec->step_quality != NULL) quality = BRIDGE_QUALITY_AUTO;
 #endif
@@ -493,7 +497,7 @@ static const uint64_t kCodecSwitchSettleMs = 800;
     // The quality item names the active codec; aptX, fixed-rate extra codecs, and non-LDAC
     // auto-ABR codecs hide LDAC's ladder and show a disabled note instead (spec 010 REQ-4).
     BOOL nonLdacAuto = active != NULL && active != &a2dp_codec_ldac && active->step_quality != NULL;
-    BOOL hideLadder = aptx || fixedExtra || (active != NULL && active != &a2dp_codec_ldac);
+    BOOL hideLadder = aptx || fixedExtra || nonLdacAuto;
     if (aptx) {
         _qualityItem.title = @"aptX Quality";
         _aptxNote.title = @"aptX is fixed 384 kbps";

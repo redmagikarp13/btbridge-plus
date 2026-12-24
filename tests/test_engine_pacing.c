@@ -28,9 +28,9 @@
 //   D. poll_timeout_ms & saturating arithmetic edges                = 13
 //   E. Negative controls / permanent mutation guards                =  5
 //   F. 1200-frame pacing/catch-up (12) & jitter headroom (10)       = 22
-//   G. variable frame sequence pacing (27) + sum/drift (2)          = 29
+//   G. variable frame pacing (29) + catch-up/clamp/multi-call (18)  = 47
 //   [meta] self-count                                               =  1
-#define kExpectedAssertions 158
+#define kExpectedAssertions 176
 
 static int checks;
 static int failures;
@@ -505,6 +505,68 @@ static void test_section_g_variable_frames(void) {
 
     expect_eq_u64("var total scheduled frames == 9216", sched, 9216ULL);
     expect_eq_u64("var total elapsed us == 192000 (zero drift)", prev - t0, 192000ULL);
+
+    // (a) catch-up with variable callFrames and pending un-emitted frames (n == 0 before stall)
+    {
+        static const struct {
+            int call_frames;
+            uint64_t pending;
+            uint64_t max_behind;
+        } cases[] = {
+            {576, 576ULL, 2400ULL},
+            {1200, 720ULL, 2400ULL},
+            {2400, 912ULL, 4800ULL},
+        };
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            int cf = cases[i].call_frames;
+            uint64_t pending = cases[i].pending;
+            uint64_t consumed = 2000ULL;
+            uint64_t s = consumed - pending;
+            uint64_t due = consumed + cases[i].max_behind + (uint64_t)cf + 1000ULL;
+            int jumped = engine_pacing_catchup(due, &consumed, &s, cases[i].max_behind, cf, rate,
+                                               0, 0ULL, t0);
+            char label[96];
+            snprintf(label, sizeof label, "var catchup cf=%d jumped", cf);
+            expect_eq_i(label, jumped, 1);
+            snprintf(label, sizeof label, "var catchup cf=%d consumed == due - cf", cf);
+            expect_eq_u64(label, consumed, due - (uint64_t)cf);
+            snprintf(label, sizeof label, "var catchup cf=%d pending preserved", cf);
+            expect_eq_u64(label, consumed - s, pending);
+            consumed += (uint64_t)cf;
+            uint64_t dl = engine_pacing_deadline_us(t0, &s, (int)(pending + (uint64_t)cf), 1,
+                                                    rate, 0, 0ULL, NULL);
+            snprintf(label, sizeof label, "var catchup cf=%d next deadline at due", cf);
+            expect_eq_u64(label, dl - t0, engine_frames_to_us(due, rate));
+        }
+    }
+
+    // (b) slot_closed floor clamp with variable callFrames and pending frames
+    {
+        int cf = 1200;
+        uint64_t pending = 576ULL;
+        uint64_t consumed = 2000ULL;
+        uint64_t s = consumed - pending;
+        uint64_t last_dl = t0 + 250000ULL; // 12000 frames @ 48 kHz
+        uint64_t due = 9600ULL;
+        int jumped = engine_pacing_catchup(due, &consumed, &s, 2400ULL, cf, rate, 1, last_dl, t0);
+        expect_eq_i("var catchup slot_closed jumped", jumped, 1);
+        expect_eq_u64("var catchup slot_closed sched floored to 12000", s, 12000ULL);
+        uint64_t next_dl = engine_pacing_deadline_us(t0, &s, (int)(pending + (uint64_t)cf), 1,
+                                                     rate, 1, last_dl, NULL);
+        expect_true("var catchup slot_closed next deadline > last_dl", next_dl > last_dl);
+    }
+
+    // (c) multi-call framesSinceEmit accumulation before emission: 576 + 720 = 1296 -> 27000 us
+    {
+        uint64_t s = 0;
+        uint64_t period = 0;
+        uint64_t frames_since_emit = 576ULL + 720ULL;
+        uint64_t dl = engine_pacing_deadline_us(t0, &s, (int)frames_since_emit, 1, rate, 0, 0ULL,
+                                                &period);
+        expect_eq_u64("var multi-call period_us == 27000", period, 27000ULL);
+        expect_eq_u64("var multi-call sched == 1296", s, 1296ULL);
+        expect_eq_u64("var multi-call deadline rel == 27000", dl - t0, 27000ULL);
+    }
 }
 
 int main(void) {
