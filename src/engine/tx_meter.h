@@ -172,10 +172,16 @@ static inline const char *tx_meter_find_n(const char *hay, size_t hay_len, const
 static inline int tx_meter_match_kbps(const char *p, const char *end) {
     while (p < end && (*p == ' ' || *p == '\t')) p++;
     if ((size_t)(end - p) < 4) return 0;
-    return tolower((unsigned char)p[0]) == 'k' &&
-           tolower((unsigned char)p[1]) == 'b' &&
-           tolower((unsigned char)p[2]) == 'p' &&
-           tolower((unsigned char)p[3]) == 's';
+    if (!(tolower((unsigned char)p[0]) == 'k' &&
+          tolower((unsigned char)p[1]) == 'b' &&
+          tolower((unsigned char)p[2]) == 'p' &&
+          tolower((unsigned char)p[3]) == 's')) {
+        return 0;
+    }
+    if ((size_t)(end - p) == 4) return 1;
+    char after = p[4];
+    return after == ' ' || after == '\t' || after == ',' || after == '.' ||
+           after == ';' || after == ')';
 }
 
 static inline unsigned int tx_meter_parse_kbps_in_span(const char *start, const char *end) {
@@ -186,11 +192,14 @@ static inline unsigned int tx_meter_parse_kbps_in_span(const char *start, const 
         while (p < end && (*p == ' ' || *p == '\t')) p++;
         if (p < end && isdigit((unsigned char)*p)) {
             uint64_t v = 0;
+            int overflow = 0;
             while (p < end && isdigit((unsigned char)*p)) {
-                if (v < 1000000U) v = v * 10U + (uint64_t)(*p - '0');
+                if (v >= 100000U) overflow = 1;
+                else v = v * 10U + (uint64_t)(*p - '0');
                 p++;
             }
-            if (v > 0 && v <= 99999U && tx_meter_match_kbps(p, end)) return (unsigned int)v;
+            if (!overflow && v > 0 && v <= 99999U && tx_meter_match_kbps(p, end))
+                return (unsigned int)v;
         }
     }
     // Fallback: any unsigned integer immediately followed by optional whitespace and "kbps".
@@ -199,13 +208,16 @@ static inline unsigned int tx_meter_parse_kbps_in_span(const char *start, const 
         if (isdigit((unsigned char)*p)) {
             const char *num_start = p;
             uint64_t v = 0;
+            int overflow = 0;
             while (p < end && isdigit((unsigned char)*p)) {
-                if (v < 1000000U) v = v * 10U + (uint64_t)(*p - '0');
+                if (v >= 100000U) overflow = 1;
+                else v = v * 10U + (uint64_t)(*p - '0');
                 p++;
             }
             if (num_start == start || (!isdigit((unsigned char)num_start[-1]) &&
                                        num_start[-1] != '.')) {
-                if (v > 0 && v <= 99999U && tx_meter_match_kbps(p, end)) return (unsigned int)v;
+                if (!overflow && v > 0 && v <= 99999U && tx_meter_match_kbps(p, end))
+                    return (unsigned int)v;
             }
             continue;
         }
@@ -219,7 +231,7 @@ static inline unsigned int tx_meter_parse_kbps_in_span(const char *start, const 
 static inline int tx_meter_parse_macos_a2dp_codec(const char *log_text, char *out, size_t cap) {
     if (!out || cap == 0) return 0;
     out[0] = '\0';
-    if (!log_text) return 0;
+    if (cap == 1 || !log_text) return 0;
 
     int found = 0;
     char best_codec[17] = {0};
@@ -241,11 +253,15 @@ static inline int tx_meter_parse_macos_a2dp_codec(const char *log_text, char *ou
 
                 char norm[17] = {0};
                 size_t rem = (size_t)(trim_end - cstart);
-                if (rem >= 12 && memcmp(cstart, "MPEG-2,4 AAC", 12) == 0 &&
-                    (rem == 12 || cstart[12] == ' ' || cstart[12] == '\t' ||
-                     cstart[12] == ',' || cstart[12] == '.')) {
-                    memcpy(norm, "AAC", 4);
-                } else {
+                if (rem >= 12 && memcmp(cstart, "MPEG-2,4 AAC", 12) == 0) {
+                    size_t k = 12;
+                    if (rem >= 15 && memcmp(cstart + 12, "-LC", 3) == 0) k = 15;
+                    if (rem == k || cstart[k] == ' ' || cstart[k] == '\t' ||
+                        cstart[k] == ',' || cstart[k] == '.') {
+                        memcpy(norm, "AAC", 4);
+                    }
+                }
+                if (norm[0] == '\0') {
                     const char *cend = cstart;
                     while (cend < trim_end && *cend != ',' && *cend != '.') cend++;
                     while (cend > cstart && (cend[-1] == ' ' || cend[-1] == '\t')) cend--;

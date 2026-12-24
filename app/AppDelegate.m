@@ -44,6 +44,14 @@ static NSString *const kSwitchingCodecMessage = @"Switching codec…";
 // Mirrors the retry settle window in BridgeEngine.m:328 (usleep(800 * 1000)).
 static const uint64_t kCodecSwitchSettleMs = 800;
 static const uint64_t kMacCodecProbeCooldownUs = 15000000ULL;
+static const uint64_t kMacCodecPostStopDelaySec = 3;
+static const uint64_t kMacCodecProbeTimeoutSec = 8;
+static const NSUInteger kMacCodecProbeMaxBytes = 1024U * 1024U;
+static const NSUInteger kMacCodecProbeChunkBytes = 16U * 1024U;
+
+static NSString *normalizeBluetoothAddress(NSString *addr) {
+    return [[addr stringByReplacingOccurrencesOfString:@":" withString:@"-"] lowercaseString];
+}
 
 static uint64_t monotonicNowUs(void) {
     static mach_timebase_info_data_t tb;
@@ -85,7 +93,12 @@ static uint64_t monotonicNowUs(void) {
     NSString *_lastBarTitle;
     NSString *_macCodecLabel;
     BOOL _macCodecProbeRunning;
+    BOOL _macCodecProbePendingForce;
+    uint64_t _macCodecProbeGen;
     uint64_t _lastMacCodecProbeUs;
+    NSTask *_macCodecTask;
+    dispatch_source_t _macCodecTimeoutTimer;
+    BOOL _terminating;
     BOOL _pendingRestart;
     uint64_t _restartToken;
 }
@@ -203,13 +216,38 @@ static uint64_t monotonicNowUs(void) {
 }
 
 - (void)applicationWillTerminate:(NSNotification *)note {
+    _terminating = YES;
     [self cancelPendingRestart];
     [self stopTxTimer];
+    [self terminateMacCodecTask];
 }
 
 - (void)dealloc {
     [self cancelPendingRestart];
     [self stopTxTimer];
+    if (_macCodecTimeoutTimer) {
+        dispatch_source_cancel(_macCodecTimeoutTimer);
+        _macCodecTimeoutTimer = nil;
+    }
+    if (_macCodecTask && _macCodecTask.isRunning) {
+        [_macCodecTask terminate];
+    }
+    _macCodecTask = nil;
+}
+
+- (void)terminateMacCodecTask {
+    if (_macCodecTimeoutTimer) {
+        dispatch_source_cancel(_macCodecTimeoutTimer);
+        _macCodecTimeoutTimer = nil;
+    }
+    NSTask *task = nil;
+    @synchronized(self) {
+        task = _macCodecTask;
+        _macCodecTask = nil;
+    }
+    if (task && task.isRunning) {
+        [task terminate];
+    }
 }
 
 - (void)cancelPendingRestart {
@@ -258,13 +296,30 @@ static uint64_t monotonicNowUs(void) {
 
 - (BOOL)hasConnectedAudioDevice {
     NSString *selected = self.deviceAddress;
+    NSString *selectedNorm = selected.length ? normalizeBluetoothAddress(selected) : nil;
     for (IOBluetoothDevice *d in IOBluetoothDevice.pairedDevices) {
         if (d.deviceClassMajor != kBluetoothDeviceClassMajorAudio) continue;
         if (!d.isConnected) continue;
-        if (!selected.length) return YES;
-        if ([d.addressString caseInsensitiveCompare:selected] == NSOrderedSame) return YES;
+        if (!selectedNorm.length) return YES;
+        if (d.addressString.length &&
+            [normalizeBluetoothAddress(d.addressString) isEqualToString:selectedNorm]) {
+            return YES;
+        }
     }
     return NO;
+}
+
+- (BOOL)clearMacCodecState {
+    BOOL changed = NO;
+    if (_macCodecLabel != nil) {
+        _macCodecLabel = nil;
+        changed = YES;
+    }
+    if ([_message hasPrefix:@"Idle · macOS:"]) {
+        _message = @"Idle";
+        changed = YES;
+    }
+    return changed;
 }
 
 + (const a2dp_codec_vtable *)defaultExtraCodec {
@@ -499,7 +554,9 @@ static uint64_t monotonicNowUs(void) {
     BOOL showBitrate = self.showBitrateInMenuBar;
     BOOL audioConnected = [self hasConnectedAudioDevice];
     if (_state == BridgeStateIdle && !audioConnected) {
-        _macCodecLabel = nil;
+        if ([self clearMacCodecState]) {
+            _macCodecProbeGen++;
+        }
     }
     NSString *codecName = self.codecName;
     BOOL aptx = [codecName isEqualToString:@"aptx"];
@@ -660,92 +717,221 @@ static uint64_t monotonicNowUs(void) {
 
     if (c.abrBitrateKbps > 0 && c.abrBitrateKbps != _lastBarAbrKbps) {
         _lastBarAbrKbps = c.abrBitrateKbps;
-        NSRange r = [_message rangeOfString:@"Auto ("];
-        if (r.location != NSNotFound) {
-            NSRange tail = NSMakeRange(r.location, _message.length - r.location);
-            NSRange end = [_message rangeOfString:@"kbps)" options:0 range:tail];
-            if (end.location != NSNotFound) {
-                NSRange span = NSMakeRange(r.location, NSMaxRange(end) - r.location);
-                NSString *replacement = [NSString stringWithFormat:@"Auto (%d kbps)", c.abrBitrateKbps];
-                _message = [_message stringByReplacingCharactersInRange:span withString:replacement];
-                _statusLine.title = _message;
+        if (_message != nil) {
+            NSRange r = [_message rangeOfString:@"Auto ("];
+            if (r.location != NSNotFound) {
+                NSRange tail = NSMakeRange(r.location, _message.length - r.location);
+                NSRange end = [_message rangeOfString:@"kbps)" options:0 range:tail];
+                if (end.location != NSNotFound) {
+                    NSUInteger innerStart = NSMaxRange(r);
+                    NSRange inner = NSMakeRange(innerStart, end.location - innerStart);
+                    NSString *innerText = [_message substringWithRange:inner];
+                    NSCharacterSet *allowed =
+                        [NSCharacterSet characterSetWithCharactersInString:@"0123456789 "];
+                    BOOL hasDigit =
+                        [innerText rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet]
+                            .location != NSNotFound;
+                    BOOL onlyDigitsOrSpaces =
+                        hasDigit &&
+                        [innerText stringByTrimmingCharactersInSet:allowed].length == 0;
+                    if (onlyDigitsOrSpaces) {
+                        NSRange span = NSMakeRange(r.location, NSMaxRange(end) - r.location);
+                        NSString *replacement =
+                            [NSString stringWithFormat:@"Auto (%d kbps)", c.abrBitrateKbps];
+                        _message =
+                            [_message stringByReplacingCharactersInRange:span
+                                                              withString:replacement];
+                        _statusLine.title = _message;
+                    }
+                }
             }
         }
     }
 }
 
 - (void)scheduleMacCodecProbeForce:(BOOL)force {
-    if (_state != BridgeStateIdle || _macCodecProbeRunning) return;
-    uint64_t nowUs = monotonicNowUs();
-    if (!force && _lastMacCodecProbeUs != 0 && nowUs > _lastMacCodecProbeUs &&
-        (nowUs - _lastMacCodecProbeUs) < kMacCodecProbeCooldownUs) {
-        return;
-    }
+    if (_state != BridgeStateIdle || _terminating) return;
     if (![self hasConnectedAudioDevice]) {
-        _macCodecLabel = nil;
-        if ([_message hasPrefix:@"Idle · macOS:"]) _message = @"Idle";
+        _macCodecProbePendingForce = NO;
+        if ([self clearMacCodecState]) {
+            _macCodecProbeGen++;
+        }
+        _statusLine.title = _message;
         _item.button.title = @"";
         return;
     }
+    if (_macCodecProbeRunning) {
+        if (force) _macCodecProbePendingForce = YES;
+        return;
+    }
+    uint64_t nowUs = monotonicNowUs();
+    if (!force && _lastMacCodecProbeUs != 0 && nowUs >= _lastMacCodecProbeUs &&
+        (nowUs - _lastMacCodecProbeUs) < kMacCodecProbeCooldownUs) {
+        return;
+    }
     _macCodecProbeRunning = YES;
+    _macCodecProbePendingForce = NO;
     _lastMacCodecProbeUs = nowUs;
+    uint64_t gen = _macCodecProbeGen;
+
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/log"];
+    task.arguments = @[
+        @"show", @"--last", @"2h", @"--predicate",
+        @"process == \"bluetoothd\" AND category == \"Server.A2DP\" AND eventMessage CONTAINS \"A2DP configured\"",
+        @"--style", @"compact",
+    ];
+    NSPipe *pipe = [NSPipe pipe];
+    task.standardOutput = pipe;
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    @synchronized(self) {
+        _macCodecTask = task;
+    }
+
     __weak AppDelegate *weakSelf = self;
+    BOOL __block completed = NO;
+    BOOL __block timedOut = NO;
+
+    void (^finishProbe)(NSString *, BOOL) = ^(NSString *label, BOOL didTimeout) {
+        AppDelegate *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (completed) return;
+        completed = YES;
+
+        if (strongSelf->_macCodecTimeoutTimer) {
+            dispatch_source_cancel(strongSelf->_macCodecTimeoutTimer);
+            strongSelf->_macCodecTimeoutTimer = nil;
+        }
+        @synchronized(strongSelf) {
+            if (strongSelf->_macCodecTask == task) {
+                strongSelf->_macCodecTask = nil;
+            }
+        }
+        strongSelf->_macCodecProbeRunning = NO;
+
+        if (!didTimeout && gen == strongSelf->_macCodecProbeGen &&
+            strongSelf->_state == BridgeStateIdle) {
+            if (![strongSelf hasConnectedAudioDevice]) {
+                [strongSelf clearMacCodecState];
+            } else {
+                strongSelf->_macCodecLabel = label;
+                if (strongSelf->_macCodecLabel.length) {
+                    if ([strongSelf->_message isEqualToString:@"Idle"] ||
+                        [strongSelf->_message hasPrefix:@"Idle · macOS:"]) {
+                        strongSelf->_message =
+                            [NSString stringWithFormat:@"Idle · macOS: %@", strongSelf->_macCodecLabel];
+                    }
+                } else if ([strongSelf->_message hasPrefix:@"Idle · macOS:"]) {
+                    strongSelf->_message = @"Idle";
+                }
+            }
+            [strongSelf refresh];
+        }
+
+        if (strongSelf->_macCodecProbePendingForce) {
+            strongSelf->_macCodecProbePendingForce = NO;
+            if (!strongSelf->_terminating && strongSelf->_state == BridgeStateIdle &&
+                [strongSelf hasConnectedAudioDevice]) {
+                [strongSelf scheduleMacCodecProbeForce:YES];
+            }
+        }
+    };
+
+    dispatch_source_t timeoutTimer =
+        dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    _macCodecTimeoutTimer = timeoutTimer;
+    dispatch_source_set_timer(
+        timeoutTimer,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMacCodecProbeTimeoutSec * NSEC_PER_SEC)),
+        DISPATCH_TIME_FOREVER,
+        250 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timeoutTimer, ^{
+        @synchronized(task) {
+            timedOut = YES;
+        }
+        if (task.isRunning) {
+            [task terminate];
+        }
+        NSLog(@"BTBridge: macOS A2DP codec log probe timed out after %llus",
+              (unsigned long long)kMacCodecProbeTimeoutSec);
+        finishProbe(nil, YES);
+    });
+    dispatch_resume(timeoutTimer);
+
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         char parsed[32] = {0};
         int ok = 0;
+        NSFileHandle *reader = [pipe fileHandleForReading];
         @try {
-            NSTask *task = [NSTask new];
-            task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/log"];
-            task.arguments = @[
-                @"show", @"--last", @"2h", @"--predicate",
-                @"process == \"bluetoothd\" AND category == \"Server.A2DP\" AND eventMessage CONTAINS \"A2DP configured\"",
-                @"--style", @"compact",
-            ];
-            NSPipe *pipe = [NSPipe pipe];
-            task.standardOutput = pipe;
-            task.standardError = [NSFileHandle fileHandleWithNullDevice];
             NSError *err = nil;
-            if ([task launchAndReturnError:&err]) {
-                NSData *data = [[pipe fileHandleForReading] readDataToEndOfFile];
+            if (![task launchAndReturnError:&err]) {
+                NSLog(@"BTBridge: macOS A2DP codec log probe launch failed: %@",
+                      err.localizedDescription ?: @"unknown error");
+            } else {
+                NSMutableData *buf = [NSMutableData data];
+                BOOL hitCap = NO;
+                while (buf.length < kMacCodecProbeMaxBytes) {
+                    NSUInteger remaining = kMacCodecProbeMaxBytes - buf.length;
+                    NSUInteger chunkLen =
+                        remaining < kMacCodecProbeChunkBytes ? remaining : kMacCodecProbeChunkBytes;
+                    NSData *chunk = [reader readDataOfLength:chunkLen];
+                    if (chunk.length == 0) break;
+                    [buf appendData:chunk];
+                    if (buf.length >= kMacCodecProbeMaxBytes) {
+                        hitCap = YES;
+                        break;
+                    }
+                }
+                if (hitCap) {
+                    NSLog(@"BTBridge: macOS A2DP codec log probe output capped at %lu bytes",
+                          (unsigned long)kMacCodecProbeMaxBytes);
+                    [reader closeFile];
+                    if (task.isRunning) [task terminate];
+                }
                 [task waitUntilExit];
-                if (task.terminationStatus == 0 && data.length > 0) {
-                    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                BOOL wasTimedOut = NO;
+                @synchronized(task) {
+                    wasTimedOut = timedOut;
+                }
+                if (!wasTimedOut && !hitCap && task.terminationStatus != 0) {
+                    AppDelegate *strongSelf = weakSelf;
+                    if (strongSelf && !strongSelf->_terminating) {
+                        NSLog(@"BTBridge: macOS A2DP codec log probe exited with status %d",
+                              task.terminationStatus);
+                    }
+                }
+                if (!wasTimedOut && (task.terminationStatus == 0 || hitCap) && buf.length > 0) {
+                    NSString *text = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding];
                     if (text.length > 0) {
                         ok = tx_meter_parse_macos_a2dp_codec(text.UTF8String, parsed, sizeof(parsed));
                     }
                 }
             }
         } @catch (NSException *ex) {
-            (void)ex;
+            NSLog(@"BTBridge: macOS A2DP codec log probe exception: %@", ex);
             ok = 0;
+        } @finally {
+            @try {
+                [reader closeFile];
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
         }
         NSString *label = ok ? @(parsed) : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
-            AppDelegate *strongSelf = weakSelf;
-            if (!strongSelf) return;
-            strongSelf->_macCodecProbeRunning = NO;
-            if (strongSelf->_state != BridgeStateIdle) return;
-            if (![strongSelf hasConnectedAudioDevice]) {
-                strongSelf->_macCodecLabel = nil;
-            } else {
-                strongSelf->_macCodecLabel = label;
-            }
-            if (strongSelf->_macCodecLabel.length) {
-                if ([strongSelf->_message isEqualToString:@"Idle"] ||
-                    [strongSelf->_message hasPrefix:@"Idle · macOS:"]) {
-                    strongSelf->_message =
-                        [NSString stringWithFormat:@"Idle · macOS: %@", strongSelf->_macCodecLabel];
-                }
-            } else if ([strongSelf->_message hasPrefix:@"Idle · macOS:"]) {
-                strongSelf->_message = @"Idle";
-            }
-            [strongSelf refresh];
+            finishProbe(label, NO);
         });
     });
 }
 
 - (void)engineState:(BridgeState)state message:(NSString *)message {
     BridgeState prevState = _state;
+    if (state != prevState) {
+        _macCodecProbeGen++;
+    }
+    if (state != BridgeStateIdle) {
+        _macCodecProbePendingForce = NO;
+    }
     if (state == BridgeStateIdle && _pendingRestart) {
         _pendingRestart = NO;
         uint64_t token = _restartToken;
@@ -788,7 +974,8 @@ static uint64_t monotonicNowUs(void) {
         (prevState == BridgeStateStreaming || prevState == BridgeStateStopping) &&
         !_pendingRestart) {
         __weak AppDelegate *weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(kMacCodecPostStopDelaySec * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
                            AppDelegate *strongSelf = weakSelf;
                            if (!strongSelf || strongSelf->_state != BridgeStateIdle) return;
@@ -825,7 +1012,12 @@ static uint64_t monotonicNowUs(void) {
 
 - (void)pickDevice:(NSMenuItem *)sender {
     [NSUserDefaults.standardUserDefaults setObject:sender.representedObject forKey:kDeviceKey];
+    _macCodecProbeGen++;
+    [self clearMacCodecState];
     [self refresh];
+    if (_state == BridgeStateIdle) {
+        [self scheduleMacCodecProbeForce:YES];
+    }
 }
 
 - (void)pickCodec:(NSMenuItem *)sender {

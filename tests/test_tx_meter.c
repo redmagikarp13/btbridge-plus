@@ -319,6 +319,43 @@ static void test_parse_macos_a2dp_codec(void) {
     expect_eq_i("parse tiny cap ok", tx_meter_parse_macos_a2dp_codec(aac_full, tiny, 5), 1);
     expect_str("parse tiny cap truncated", tiny, "AAC ");
     expect_eq_i("parse tiny cap guard", (unsigned char)tiny[5], 0x5A);
+
+    char cap1[3] = {'A', 'B', 'C'};
+    expect_eq_i("parse cap 1 returns 0", tx_meter_parse_macos_a2dp_codec(aac_full, cap1, 1), 0);
+    expect_eq_i("parse cap 1 NUL", cap1[0], '\0');
+    expect_eq_i("parse cap 1 guard", cap1[1], 'B');
+
+    const char *crlf =
+        "A2DP configured at 44.1 KHz. Codec: SBC, bitrate: 328 kbps\r\n"
+        "A2DP configured at 44.1 KHz. Codec: AAC-LC, VBR max: 256 kbps\r\n";
+    expect_eq_i("parse CRLF ok", tx_meter_parse_macos_a2dp_codec(crlf, out, sizeof out), 1);
+    expect_str("parse CRLF", out, "AAC 256k");
+
+    const char *no_nl = "A2DP configured at 48.0 KHz. Codec: SBC, bitrate: 328 kbps";
+    expect_eq_i("parse no trailing nl ok", tx_meter_parse_macos_a2dp_codec(no_nl, out, sizeof out), 1);
+    expect_str("parse no trailing nl", out, "SBC 328k");
+
+    const char *br_10000 = "A2DP configured at 48.0 KHz. Codec: LDAC, bitrate: 10000 kbps\n";
+    expect_eq_i("parse 10000 kbps ok", tx_meter_parse_macos_a2dp_codec(br_10000, out, sizeof out), 1);
+    expect_str("parse 10000 kbps", out, "LDAC 10000k");
+
+    const char *br_overflow =
+        "A2DP configured at 48.0 KHz. Codec: SBC, bitrate: 99999999999999999999 kbps\n";
+    expect_eq_i("parse overflow kbps ok", tx_meter_parse_macos_a2dp_codec(br_overflow, out, sizeof out), 1);
+    expect_str("parse overflow kbps omitted", out, "SBC");
+
+    const char *br_decimal = "A2DP configured at 44.1 kbps. Codec: SBC, 44.1 kbps\n";
+    expect_eq_i("parse 44.1 kbps ok", tx_meter_parse_macos_a2dp_codec(br_decimal, out, sizeof out), 1);
+    expect_str("parse 44.1 kbps omitted", out, "SBC");
+
+    const char *kbps_suffix = "A2DP configured at 48.0 KHz. Codec: SBC, 328 kbpsX\n";
+    expect_eq_i("parse kbps suffix ok", tx_meter_parse_macos_a2dp_codec(kbps_suffix, out, sizeof out), 1);
+    expect_str("parse kbps needs delimiter", out, "SBC");
+
+    const char *mpeg_lc =
+        "A2DP configured at 44.1 KHz. Codec: MPEG-2,4 AAC-LC, VBR max: 256 kbps.\n";
+    expect_eq_i("parse MPEG-2,4 AAC-LC ok", tx_meter_parse_macos_a2dp_codec(mpeg_lc, out, sizeof out), 1);
+    expect_str("parse MPEG-2,4 AAC-LC", out, "AAC 256k");
 }
 
 int main(void) {
