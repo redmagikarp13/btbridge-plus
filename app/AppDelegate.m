@@ -62,6 +62,8 @@ static NSString *const kTxMeterIdleTitle = @"TX Mac→BT: — (não mede RF)";
     NSTimer *_txTimer;
     tx_meter_counters _lastTxCounters;
     BOOL _hasLastTxCounters;
+    BOOL _pendingRestart;
+    uint64_t _restartToken;
 }
 
 - (NSString *)argument:(NSString *)flag {
@@ -146,6 +148,7 @@ static NSString *const kTxMeterIdleTitle = @"TX Mac→BT: — (não mede RF)";
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    [self cancelPendingRestart];
     if (_engine.state == BridgeStateIdle) {
         [self writeStats];
         return NSTerminateNow;
@@ -162,11 +165,18 @@ static NSString *const kTxMeterIdleTitle = @"TX Mac→BT: — (não mede RF)";
 }
 
 - (void)applicationWillTerminate:(NSNotification *)note {
+    [self cancelPendingRestart];
     [self stopTxTimer];
 }
 
 - (void)dealloc {
+    [self cancelPendingRestart];
     [self stopTxTimer];
+}
+
+- (void)cancelPendingRestart {
+    _pendingRestart = NO;
+    _restartToken++;
 }
 
 - (void)writeStats {
@@ -456,10 +466,10 @@ static NSString *const kTxMeterIdleTitle = @"TX Mac→BT: — (não mede RF)";
                                                  : NULL;
         BOOL match = (active != NULL && itemCodec == active) || [m.representedObject isEqual:codecName];
         m.state = match ? NSControlStateValueOn : NSControlStateValueOff;
+        // Items with action == nil (the unavailable aptX row and its reason line) stay disabled
+        // always; valid items are locked during Connecting/Stopping to avoid a stop/start race.
+        m.enabled = (m.action != nil) && !busy;
     }
-    // enabled is decided once in buildMenu: the aptX item of a build without libavcodec must stay
-    // disabled always. Picking a codec only writes the choice — it takes effect on the next start,
-    // so there is nothing to lock while streaming.
 
     // The quality item names the active codec; aptX and fixed-rate extra codecs have no ladder,
     // so a disabled note stands in while one is selected (spec 010 REQ-4).
@@ -526,6 +536,30 @@ static NSString *const kTxMeterIdleTitle = @"TX Mac→BT: — (não mede RF)";
 }
 
 - (void)engineState:(BridgeState)state message:(NSString *)message {
+    if (state == BridgeStateIdle && _pendingRestart) {
+        _pendingRestart = NO;
+        uint64_t token = _restartToken;
+        _state = state;
+        _message = @"Switching codec…";
+        [self stopTxTimer];
+        _txMeterLine.title = kTxMeterIdleTitle;
+        [self refresh];
+        __weak AppDelegate *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+                           AppDelegate *strongSelf = weakSelf;
+                           if (!strongSelf || token != strongSelf->_restartToken ||
+                               strongSelf->_state != BridgeStateIdle)
+                               return;
+                           if (strongSelf.deviceAddress != nil) {
+                               [strongSelf start];
+                           } else {
+                               strongSelf->_message = @"Idle";
+                               [strongSelf refresh];
+                           }
+                       });
+        return;
+    }
     _state = state;
     _message = message;
     if (state == BridgeStateStreaming) {
@@ -538,11 +572,13 @@ static NSString *const kTxMeterIdleTitle = @"TX Mac→BT: — (não mede RF)";
 }
 
 - (void)toggle:(id)sender {
+    [self cancelPendingRestart];
     if (_state == BridgeStateStreaming) [_engine stop];
     else if (self.deviceAddress) [self start];
 }
 
 - (void)start {
+    [self cancelPendingRestart];
     NSString *codecName = self.codecName;
     const a2dp_codec_vtable *codec = [AppDelegate vtableForName:codecName];
     if (!codec) {
@@ -572,17 +608,29 @@ static NSString *const kTxMeterIdleTitle = @"TX Mac→BT: — (não mede RF)";
         [self refresh];
         return;
     }
+    if (_state == BridgeStateConnecting || _state == BridgeStateStopping) return;
+    NSString *prevName = self.codecName;
+    const a2dp_codec_vtable *prevVt = [AppDelegate vtableForName:prevName logFailure:NO];
+    const a2dp_codec_vtable *pickedVt = [AppDelegate vtableForName:picked logFailure:NO];
+    BOOL isSame = (prevVt != NULL && pickedVt == prevVt) || [picked.lowercaseString isEqualToString:prevName];
     _codecOverride = nil;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     [defaults setObject:picked forKey:kCodecKey];
-    const a2dp_codec_vtable *vt = [AppDelegate vtableForName:picked logFailure:NO];
-    BOOL allows96k = ![picked.lowercaseString isEqualToString:@"aptx"] && (vt == NULL || vt == &a2dp_codec_ldac);
+    BOOL allows96k = ![picked.lowercaseString isEqualToString:@"aptx"] && (pickedVt == NULL || pickedVt == &a2dp_codec_ldac);
     if (!allows96k && self.sampleRate == 96000) {
         // Active codecs without 96 kHz support clamp the saved rate to 48 kHz: the UI owns the
         // (codec, rate) pair, not the engine (spec 010 REQ-4).
         [defaults setInteger:48000 forKey:kRateKey];
     }
-    [self refresh];
+    if (_state == BridgeStateStreaming && !isSame && self.deviceAddress != nil) {
+        _pendingRestart = YES;
+        _restartToken++;
+        _message = @"Switching codec…";
+        [self refresh];
+        [_engine stop];
+    } else {
+        [self refresh];
+    }
 }
 
 - (void)pickQuality:(NSMenuItem *)sender {
