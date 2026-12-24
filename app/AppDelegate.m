@@ -37,6 +37,9 @@ static NSString *const kCodecKey = @"codec";
 static NSString *const kQualityKey = @"quality";
 static NSString *const kRateKey = @"sampleRate";
 static NSString *const kTxMeterIdleTitle = @"TX Mac→BT: — (não mede RF)";
+static NSString *const kSwitchingCodecMessage = @"Switching codec…";
+// Mirrors the retry settle window in BridgeEngine.m:328 (usleep(800 * 1000)).
+static const uint64_t kCodecSwitchSettleMs = 800;
 
 @interface AppDelegate () <NSMenuDelegate>
 @end
@@ -96,8 +99,14 @@ static NSString *const kTxMeterIdleTitle = @"TX Mac→BT: — (não mede RF)";
                                                                  queue:NSOperationQueue.mainQueue
                                                             usingBlock:^(NSNotification *n) {
                                                                 AppDelegate *strongSelf = weakSelf;
-                                                                if (strongSelf && strongSelf->_engine.state != BridgeStateIdle)
+                                                                if (!strongSelf) return;
+                                                                [strongSelf cancelPendingRestart];
+                                                                if (strongSelf->_engine.state != BridgeStateIdle) {
                                                                     [strongSelf->_engine stopAndWait];
+                                                                } else if ([strongSelf->_message isEqualToString:kSwitchingCodecMessage]) {
+                                                                    strongSelf->_message = @"Idle";
+                                                                    [strongSelf refresh];
+                                                                }
                                                             }];
 
     NSString *statsPath = [self argument:@"--stats"];
@@ -540,12 +549,12 @@ static NSString *const kTxMeterIdleTitle = @"TX Mac→BT: — (não mede RF)";
         _pendingRestart = NO;
         uint64_t token = _restartToken;
         _state = state;
-        _message = @"Switching codec…";
+        _message = kSwitchingCodecMessage;
         [self stopTxTimer];
         _txMeterLine.title = kTxMeterIdleTitle;
         [self refresh];
         __weak AppDelegate *weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kCodecSwitchSettleMs * NSEC_PER_MSEC)),
                        dispatch_get_main_queue(), ^{
                            AppDelegate *strongSelf = weakSelf;
                            if (!strongSelf || token != strongSelf->_restartToken ||
@@ -625,7 +634,7 @@ static NSString *const kTxMeterIdleTitle = @"TX Mac→BT: — (não mede RF)";
     if (_state == BridgeStateStreaming && !isSame && self.deviceAddress != nil) {
         _pendingRestart = YES;
         _restartToken++;
-        _message = @"Switching codec…";
+        _message = kSwitchingCodecMessage;
         [self refresh];
         [_engine stop];
     } else {
