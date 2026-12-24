@@ -12,6 +12,7 @@
 #import "AppDelegate.h"
 
 #include <mach/mach_time.h>
+#include <stdatomic.h>
 
 #import <IOBluetooth/IOBluetooth.h>
 
@@ -98,7 +99,7 @@ static uint64_t monotonicNowUs(void) {
     uint64_t _lastMacCodecProbeUs;
     NSTask *_macCodecTask;
     dispatch_source_t _macCodecTimeoutTimer;
-    BOOL _terminating;
+    atomic_bool _terminating;
     BOOL _pendingRestart;
     uint64_t _restartToken;
 }
@@ -216,7 +217,7 @@ static uint64_t monotonicNowUs(void) {
 }
 
 - (void)applicationWillTerminate:(NSNotification *)note {
-    _terminating = YES;
+    atomic_store(&_terminating, true);
     [self cancelPendingRestart];
     [self stopTxTimer];
     [self terminateMacCodecTask];
@@ -750,7 +751,7 @@ static uint64_t monotonicNowUs(void) {
 }
 
 - (void)scheduleMacCodecProbeForce:(BOOL)force {
-    if (_state != BridgeStateIdle || _terminating) return;
+    if (_state != BridgeStateIdle || atomic_load(&_terminating)) return;
     if (![self hasConnectedAudioDevice]) {
         _macCodecProbePendingForce = NO;
         if ([self clearMacCodecState]) {
@@ -830,7 +831,7 @@ static uint64_t monotonicNowUs(void) {
 
         if (strongSelf->_macCodecProbePendingForce) {
             strongSelf->_macCodecProbePendingForce = NO;
-            if (!strongSelf->_terminating && strongSelf->_state == BridgeStateIdle &&
+            if (!atomic_load(&strongSelf->_terminating) && strongSelf->_state == BridgeStateIdle &&
                 [strongSelf hasConnectedAudioDevice]) {
                 [strongSelf scheduleMacCodecProbeForce:YES];
             }
@@ -846,6 +847,7 @@ static uint64_t monotonicNowUs(void) {
         DISPATCH_TIME_FOREVER,
         250 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(timeoutTimer, ^{
+        if (completed) return;
         @synchronized(task) {
             timedOut = YES;
         }
@@ -863,8 +865,20 @@ static uint64_t monotonicNowUs(void) {
         int ok = 0;
         NSFileHandle *reader = [pipe fileHandleForReading];
         @try {
+            BOOL skipLaunch = NO;
+            @synchronized(task) {
+                skipLaunch = timedOut;
+            }
+            AppDelegate *preLaunchSelf = weakSelf;
+            if (!preLaunchSelf || atomic_load(&preLaunchSelf->_terminating)) {
+                skipLaunch = YES;
+            }
+            preLaunchSelf = nil;
+
             NSError *err = nil;
-            if (![task launchAndReturnError:&err]) {
+            if (skipLaunch) {
+                // Terminating or already timed out before spawn; do not launch /usr/bin/log.
+            } else if (![task launchAndReturnError:&err]) {
                 NSLog(@"BTBridge: macOS A2DP codec log probe launch failed: %@",
                       err.localizedDescription ?: @"unknown error");
             } else {
@@ -887,6 +901,15 @@ static uint64_t monotonicNowUs(void) {
                           (unsigned long)kMacCodecProbeMaxBytes);
                     [reader closeFile];
                     if (task.isRunning) [task terminate];
+                    const uint8_t *rawBytes = (const uint8_t *)buf.bytes;
+                    NSUInteger trimLen = 0;
+                    for (NSUInteger i = buf.length; i > 0; i--) {
+                        if (rawBytes[i - 1] == '\n') {
+                            trimLen = i;
+                            break;
+                        }
+                    }
+                    buf.length = trimLen;
                 }
                 [task waitUntilExit];
                 BOOL wasTimedOut = NO;
@@ -895,7 +918,7 @@ static uint64_t monotonicNowUs(void) {
                 }
                 if (!wasTimedOut && !hitCap && task.terminationStatus != 0) {
                     AppDelegate *strongSelf = weakSelf;
-                    if (strongSelf && !strongSelf->_terminating) {
+                    if (strongSelf && !atomic_load(&strongSelf->_terminating)) {
                         NSLog(@"BTBridge: macOS A2DP codec log probe exited with status %d",
                               task.terminationStatus);
                     }
