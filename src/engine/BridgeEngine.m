@@ -1509,6 +1509,15 @@ static void onAvrcpFrame(void *ctx, const avrcp_msg *msg, const uint8_t *raw, si
                                       atomic_load(&_recaps), [self avrcpStatValue], [self abrStatValue]];
 }
 
+- (BridgeTxCounters)txCounters {
+    return (BridgeTxCounters){
+        .packets = atomic_load_explicit(&_packets, memory_order_relaxed),
+        .droppedLate = atomic_load_explicit(&_droppedLate, memory_order_relaxed),
+        .eagain = atomic_load_explicit(&_eagain, memory_order_relaxed),
+        .splits = atomic_load_explicit(&_splits, memory_order_relaxed),
+    };
+}
+
 - (void)dealloc {
     if (_abrTimer) {
         dispatch_source_cancel(_abrTimer);

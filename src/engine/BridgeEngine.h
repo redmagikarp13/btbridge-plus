@@ -16,6 +16,13 @@ typedef NS_ENUM(NSInteger, BridgeState) {
     BridgeStateStopping,
 };
 
+typedef struct {
+    uint64_t packets;
+    uint64_t droppedLate;
+    uint64_t eagain;
+    uint64_t splits;
+} BridgeTxCounters;
+
 @interface BridgeEngine : NSObject
 
 // Delivered on the main queue. message is a short human-readable status or error.
@@ -52,6 +59,9 @@ typedef NS_ENUM(NSInteger, BridgeState) {
 
 // One-line throughput / level summary for diagnostics. Call from the main thread.
 - (NSString *)statistics;
+
+// Side-effect-free snapshot of local Mac->BT TX counters (pure atomic_load; does not touch -statistics state).
+- (BridgeTxCounters)txCounters;
 
 @end
 

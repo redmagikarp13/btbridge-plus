@@ -16,6 +16,7 @@
 #import "BridgeEngine.h"
 #import "SystemAudioTap.h"
 #include "a2dp_codec.h" // the vtable contract; also reaches us through BridgeEngine.h
+#include "tx_meter.h"
 
 // The aptX adapter header pulls in <libavcodec/*>, so it is included only in the flavor that
 // linked FFmpeg: `make aptx-app` adds -DBTBRIDGE_HAVE_APTX=1, the default $(APP) rule does not.
@@ -35,6 +36,7 @@ static NSString *const kDeviceKey = @"deviceAddress";
 static NSString *const kCodecKey = @"codec";
 static NSString *const kQualityKey = @"quality";
 static NSString *const kRateKey = @"sampleRate";
+static NSString *const kTxMeterIdleTitle = @"TX Mac→BT: — (não mede RF)";
 
 @interface AppDelegate () <NSMenuDelegate>
 @end
@@ -43,6 +45,7 @@ static NSString *const kRateKey = @"sampleRate";
     NSStatusItem *_item;
     NSMenu *_menu;
     NSMenuItem *_statusLine;
+    NSMenuItem *_txMeterLine;
     NSMenuItem *_toggle;
     NSMenu *_devicesMenu;
     NSMenu *_codecMenu;
@@ -53,8 +56,12 @@ static NSString *const kRateKey = @"sampleRate";
     BridgeEngine *_engine;
     BridgeState _state;
     NSString *_message;
+    NSString *_codecOverride;
     NSFileHandle *_stats;
     NSTimer *_statsTimer;
+    NSTimer *_txTimer;
+    tx_meter_counters _lastTxCounters;
+    BOOL _hasLastTxCounters;
 }
 
 - (NSString *)argument:(NSString *)flag {
@@ -130,6 +137,10 @@ static NSString *const kRateKey = @"sampleRate";
     NSString *q = [self argument:@"--quality"];
     if (q && ![AppDelegate parseQualityArgument:q value:&quality]) return;
 #endif
+    if (c.length) {
+        _codecOverride = c.lowercaseString;
+        [self refresh];
+    }
     [_engine startWithAddress:autostart codec:codec quality:quality
                    sampleRate:r ? r.intValue : [self sampleRate]];
 }
@@ -150,6 +161,14 @@ static NSString *const kRateKey = @"sampleRate";
     return NSTerminateCancel;
 }
 
+- (void)applicationWillTerminate:(NSNotification *)note {
+    [self stopTxTimer];
+}
+
+- (void)dealloc {
+    [self stopTxTimer];
+}
+
 - (void)writeStats {
     if (!_stats) return;
     NSString *line = [NSString stringWithFormat:@"%@ state=%ld %@ | %@\n", [NSDate date], (long)_state, _message,
@@ -165,8 +184,11 @@ static NSString *const kRateKey = @"sampleRate";
 
 - (int)quality {
     // Valid range is 0..BRIDGE_QUALITY_EXP_798 (3 = Adaptive/Auto, 4 = Experimental 798 kbps).
-    NSInteger q = [NSUserDefaults.standardUserDefaults integerForKey:kQualityKey];
-    return (q >= 0 && q <= BRIDGE_QUALITY_EXP_798) ? (int)q : 0;
+    // Missing key defaults to Auto; an explicitly saved 0 (HQ 990) is preserved.
+    NSNumber *raw = [NSUserDefaults.standardUserDefaults objectForKey:kQualityKey];
+    if (!raw || ![raw isKindOfClass:NSNumber.class]) return BRIDGE_QUALITY_AUTO;
+    NSInteger q = raw.integerValue;
+    return (q >= 0 && q <= BRIDGE_QUALITY_EXP_798) ? (int)q : BRIDGE_QUALITY_AUTO;
 }
 
 - (int)sampleRate {
@@ -184,6 +206,7 @@ static NSString *const kRateKey = @"sampleRate";
 }
 
 - (NSString *)codecName {
+    if (_codecOverride.length) return _codecOverride.lowercaseString;
     NSString *name = [NSUserDefaults.standardUserDefaults stringForKey:kCodecKey];
     // No key written means the user never chose: use the first externally registered codec when
     // present, otherwise LDAC stays the default (spec 010 REQ-4). The stored value is normalised to
@@ -285,6 +308,9 @@ static NSString *const kRateKey = @"sampleRate";
     _statusLine = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
     _statusLine.enabled = NO;
     [_menu addItem:_statusLine];
+    _txMeterLine = [[NSMenuItem alloc] initWithTitle:kTxMeterIdleTitle action:nil keyEquivalent:@""];
+    _txMeterLine.enabled = NO;
+    [_menu addItem:_txMeterLine];
     [_menu addItem:NSMenuItem.separatorItem];
 
     _toggle = [[NSMenuItem alloc] initWithTitle:@"" action:@selector(toggle:) keyEquivalent:@""];
@@ -462,9 +488,52 @@ static NSString *const kRateKey = @"sampleRate";
     }
 }
 
+- (tx_meter_counters)readTxMeterCounters {
+    BridgeTxCounters c = [_engine txCounters];
+    return (tx_meter_counters){
+        .packets = c.packets,
+        .dropped_late = c.droppedLate,
+        .eagain = c.eagain,
+        .splits = c.splits,
+    };
+}
+
+- (void)startTxTimer {
+    if (_txTimer) return;
+    _lastTxCounters = [self readTxMeterCounters];
+    _hasLastTxCounters = YES;
+    __weak AppDelegate *weakSelf = self;
+    _txTimer = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+        [weakSelf updateTxMeter];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:_txTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)stopTxTimer {
+    [_txTimer invalidate];
+    _txTimer = nil;
+    _hasLastTxCounters = NO;
+}
+
+- (void)updateTxMeter {
+    tx_meter_counters cur = [self readTxMeterCounters];
+    tx_meter_counters win = _hasLastTxCounters ? tx_meter_delta(cur, _lastTxCounters) : cur;
+    _lastTxCounters = cur;
+    _hasLastTxCounters = YES;
+    char buf[256];
+    tx_meter_format(buf, sizeof(buf), win, cur);
+    _txMeterLine.title = @(buf);
+}
+
 - (void)engineState:(BridgeState)state message:(NSString *)message {
     _state = state;
     _message = message;
+    if (state == BridgeStateStreaming) {
+        [self startTxTimer];
+    } else {
+        [self stopTxTimer];
+        _txMeterLine.title = kTxMeterIdleTitle;
+    }
     [self refresh];
 }
 
@@ -503,6 +572,7 @@ static NSString *const kRateKey = @"sampleRate";
         [self refresh];
         return;
     }
+    _codecOverride = nil;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     [defaults setObject:picked forKey:kCodecKey];
     const a2dp_codec_vtable *vt = [AppDelegate vtableForName:picked logFailure:NO];
