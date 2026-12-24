@@ -58,12 +58,12 @@
 #include "avdtp_fixtures.h"
 
 // Total assertions main() must execute, counting the self-check itself. Breakdown, so a
-// future edit knows what it is changing: check_identity 8, check_geometry 13,
+// future edit knows what it is changing: check_identity 9, check_geometry 13,
 // check_matches 17, check_select_config 57, check_create_encode 8, check_step_quality 21,
 // check_registry 65, [meta] 1.
 // The [meta] line below is what proves this number, not this comment: it compares the count
 // that actually ran against the define, and the T2 fix round caught two wrong guesses here.
-#define kExpectedAssertions 196
+#define kExpectedAssertions 197
 
 #define kSentinel 0xa5       // fills every output buffer before a call that may refuse
 #define kLenSentinel 0xa5a5u // fills *out_len before a call that may refuse
@@ -174,6 +174,8 @@ static void check_identity(void) {
                     a2dp_codec_ldac.create != NULL && a2dp_codec_ldac.encode != NULL &&
                     a2dp_codec_ldac.destroy != NULL);
     expect_true("[E] step_quality is present on a2dp_codec_ldac", a2dp_codec_ldac.step_quality != NULL);
+    expect_true("[E] frames_for_next is NULL on fixed-frame a2dp_codec_ldac",
+                a2dp_codec_ldac.frames_for_next == NULL);
 }
 
 // ---------------------------------------------------------------------------

@@ -147,6 +147,9 @@ static const uint64_t kCodecSwitchSettleMs = 800;
     // the engine as BRIDGE_QUALITY_AUTO rather than intValue's 0 = High.
     NSString *q = [self argument:@"--quality"];
     if (q && ![AppDelegate parseQualityArgument:q value:&quality]) return;
+    if (!q && codec != &a2dp_codec_ldac && codec->step_quality != NULL) quality = BRIDGE_QUALITY_AUTO;
+#else
+    if (codec != &a2dp_codec_ldac && codec->step_quality != NULL) quality = BRIDGE_QUALITY_AUTO;
 #endif
     if (c.length) {
         _codecOverride = c.lowercaseString;
@@ -487,15 +490,19 @@ static const uint64_t kCodecSwitchSettleMs = 800;
         m.enabled = (m.action != nil) && !busy;
     }
 
-    // The quality item names the active codec; aptX and fixed-rate extra codecs have no ladder,
-    // so a disabled note stands in while one is selected (spec 010 REQ-4).
-    BOOL hideLadder = aptx || fixedExtra;
+    // The quality item names the active codec; aptX, fixed-rate extra codecs, and non-LDAC
+    // auto-ABR codecs hide LDAC's ladder and show a disabled note instead (spec 010 REQ-4).
+    BOOL nonLdacAuto = active != NULL && active != &a2dp_codec_ldac && active->step_quality != NULL;
+    BOOL hideLadder = aptx || fixedExtra || (active != NULL && active != &a2dp_codec_ldac);
     if (aptx) {
         _qualityItem.title = @"aptX Quality";
         _aptxNote.title = @"aptX is fixed 384 kbps";
     } else if (fixedExtra) {
         _qualityItem.title = [NSString stringWithFormat:@"%s Quality", active->name];
         _aptxNote.title = @"Fixed mode (no quality ladder)";
+    } else if (nonLdacAuto) {
+        _qualityItem.title = [NSString stringWithFormat:@"%s Quality", active->name];
+        _aptxNote.title = @"Auto (ABR)";
     } else {
         _qualityItem.title = @"LDAC Quality";
     }
@@ -609,7 +616,8 @@ static const uint64_t kCodecSwitchSettleMs = 800;
         [self refresh];
         return;
     }
-    [_engine startWithAddress:self.deviceAddress codec:codec quality:self.quality sampleRate:self.sampleRate];
+    int quality = (codec != &a2dp_codec_ldac && codec->step_quality != NULL) ? BRIDGE_QUALITY_AUTO : self.quality;
+    [_engine startWithAddress:self.deviceAddress codec:codec quality:quality sampleRate:self.sampleRate];
 }
 
 - (void)pickDevice:(NSMenuItem *)sender {

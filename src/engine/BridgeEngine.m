@@ -4,6 +4,7 @@
 #include <mach/mach_time.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
@@ -227,10 +228,13 @@ static BOOL isBluetoothAddress(NSString *address) {
             return;
         }
         self->_codec = codec;
-        if (quality == BRIDGE_QUALITY_AUTO && codec && codec->step_quality != NULL) {
+        if (codec != &a2dp_codec_ldac && codec->step_quality != NULL) {
+            self->_autoQuality = YES;
+            self->_quality = 1;
+        } else if (quality == BRIDGE_QUALITY_AUTO && codec->step_quality != NULL) {
             self->_autoQuality = YES;
             self->_quality = 1; // SQ initial tier
-        } else if (quality == BRIDGE_QUALITY_EXP_798 && codec && codec->step_quality != NULL) {
+        } else if (quality == BRIDGE_QUALITY_EXP_798 && codec->step_quality != NULL) {
             self->_autoQuality = NO;
             self->_quality = BRIDGE_QUALITY_EXP_798;
         } else {
@@ -251,7 +255,7 @@ static BOOL isBluetoothAddress(NSString *address) {
             [self report:BridgeStateStreaming
                  message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · Auto (%d kbps)",
                                                     codec->name, self->_rate / 1000.0, kbps]];
-        } else if (codec->step_quality != NULL) {
+        } else if (codec == &a2dp_codec_ldac && codec->step_quality != NULL) {
             [self report:BridgeStateStreaming
                  message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · %@", codec->name,
                                                     self->_rate / 1000.0,
@@ -622,7 +626,8 @@ static void *encoderMain(void *arg) {
 // cached at start, no vtable field is read here, and the body does no allocation, logging or
 // locking.
 - (void)encodeLoop {
-    const int frames = _framesPerCall; // cached geometry, read once; not from the vtable
+    const int frames = _framesPerCall; // cached geometry (max capacity), read once; not from the vtable
+    int (*const framesForNext)(a2dp_codec *) = _codec->frames_for_next;
     float *pcm = _pcm;                 // session buffers from -bringUp:error: (released in tearDown)
     uint8_t *pkt = _pkt;
     int fd = _link.mediaFd;
@@ -633,7 +638,9 @@ static void *encoderMain(void *arg) {
     const uint32_t maxQueued = (uint32_t)(kMaxQueuedSeconds * _rate);
     const uint32_t jitter = engine_pacing_jitter_frames((uint32_t)(kJitterSeconds * _rate),
                                                         frames, _rate, 20000u, maxQueued);
-    const uint64_t maxBehind = (uint64_t)(kMaxCatchUpSeconds * _rate);
+    const uint64_t baseBehind = (uint64_t)(kMaxCatchUpSeconds * _rate);
+    const uint64_t twoFrames = (uint64_t)frames * 2ULL;
+    const uint64_t maxBehind = baseBehind > twoFrames ? baseBehind : twoFrames;
     const uint64_t t0Us = nowUs();
     media_tx_counts tx = {0};
     uint64_t consumed = 0;
@@ -641,7 +648,8 @@ static void *encoderMain(void *arg) {
     uint64_t lastAcceptUs = t0Us;
     BOOL priming = YES; // waiting for the jitter buffer to fill before playing capture
     uint32_t ditherState = 0x9e3779b9u;
-    int callsSinceEmit = 0; // encode() calls since the last emitted packet; drives pacing
+    int callsSinceEmit = 0;       // encode() calls since the last emitted packet; drives pacing
+    uint64_t framesSinceEmit = 0; // PCM frames since the last emitted packet for dynamic frame sizes
     const MediaTxStatSlots txStats = {
         &_txCapRequested, &_txCapEffective, &_txPacketBytes,
         &_droppedLate,    &_worstLatenessUs, &_eagain,
@@ -659,13 +667,22 @@ static void *encoderMain(void *arg) {
     uint64_t winMaxStallUs = 0;
 
     while (!atomic_load(&_stopEncoder) && !_link.interrupted) {
+        int callFrames = frames;
+        if (framesForNext) {
+            callFrames = framesForNext(_encoder);
+            if (callFrames < 1 || callFrames > frames) {
+                [self encoderFailed:[NSString stringWithFormat:@"%s encoder reported invalid frame count",
+                                                               _codec->name]];
+                return;
+            }
+        }
         uint64_t loopNowUs = nowUs();
         uint64_t elapsedUs = loopNowUs > t0Us ? loopNowUs - t0Us : 0;
         uint64_t due = engine_us_to_frames(elapsedUs, _rate);
-        engine_pacing_catchup(due, &consumed, &scheduledFrames, maxBehind, frames, _rate,
+        engine_pacing_catchup(due, &consumed, &scheduledFrames, maxBehind, callFrames, _rate,
                               tx.slot_closed, tx.last_deadline_us, t0Us);
         while (!atomic_load(&_stopEncoder) && !_link.interrupted && consumed <= due &&
-               (due - consumed) >= (uint64_t)frames) {
+               (due - consumed) >= (uint64_t)callFrames) {
             uint32_t queued = pcm_ring_available(&_ring);
             if (queued > maxQueued) {
                 pcm_ring_skip(&_ring, queued - jitter);
@@ -674,30 +691,41 @@ static void *encoderMain(void *arg) {
             }
             if (priming && queued >= jitter) priming = NO;
             float peak = 0;
-            if (!priming && pcm_ring_read(&_ring, pcm, frames)) {
-                for (int i = 0; i < frames * 2; i++) peak = fmaxf(peak, fabsf(pcm[i]));
+            if (!priming && pcm_ring_read(&_ring, pcm, callFrames)) {
+                for (int i = 0; i < callFrames * 2; i++) peak = fmaxf(peak, fabsf(pcm[i]));
                 uint32_t bits;
                 memcpy(&bits, &peak, sizeof bits);
                 uint32_t old = atomic_load(&_peakBits);
                 while (bits > old && !atomic_compare_exchange_weak(&_peakBits, &old, bits)) {
                 }
             } else {
-                memset(pcm, 0, sizeof(float) * 2 * (size_t)frames);
+                memset(pcm, 0, sizeof(float) * 2 * (size_t)callFrames);
                 if (!priming) {
                     priming = YES;
                     atomic_fetch_add(&_underruns, 1);
                 }
             }
-            if (peak < 1e-6f) applySilenceKeepaliveDither(pcm, frames * 2, &ditherState);
-            consumed += (uint64_t)frames;
+            if (peak < 1e-6f) applySilenceKeepaliveDither(pcm, callFrames * 2, &ditherState);
+            consumed += (uint64_t)callFrames;
 
             callsSinceEmit++;
+            framesSinceEmit += (uint64_t)callFrames;
             int n = _codec->encode(_encoder, pcm, pkt, _maxPacket);
             if (n < 0) {
                 [self encoderFailed:[NSString stringWithFormat:@"%s encoder error", _codec->name]];
                 return;
             }
-            if (n == 0) continue; // still buffering; callsSinceEmit keeps accumulating
+            if (n == 0) {
+                if (framesForNext) {
+                    callFrames = framesForNext(_encoder);
+                    if (callFrames < 1 || callFrames > frames) {
+                        [self encoderFailed:[NSString stringWithFormat:@"%s encoder reported invalid frame count",
+                                                                       _codec->name]];
+                        return;
+                    }
+                }
+                continue; // still buffering; counters keep accumulating
+            }
 
             if (tx.cap_requested == 0) {
                 int capRc = media_tx_cap_apply(fd, (size_t)n, &tx.cap_requested, &tx.cap_effective);
@@ -709,10 +737,23 @@ static void *encoderMain(void *arg) {
             }
 
             uint64_t periodUs = 0;
-            uint64_t deadlineUs = engine_pacing_deadline_us(
-                t0Us, &scheduledFrames, callsSinceEmit, frames, _rate, tx.slot_closed,
-                tx.last_deadline_us, &periodUs);
+            uint64_t deadlineUs;
+            if (framesForNext) {
+                if (framesSinceEmit == 0 || framesSinceEmit > (uint64_t)INT_MAX) {
+                    [self encoderFailed:[NSString stringWithFormat:@"%s encoder reported invalid frame count",
+                                                                   _codec->name]];
+                    return;
+                }
+                deadlineUs = engine_pacing_deadline_us(
+                    t0Us, &scheduledFrames, (int)framesSinceEmit, 1, _rate, tx.slot_closed,
+                    tx.last_deadline_us, &periodUs);
+            } else {
+                deadlineUs = engine_pacing_deadline_us(
+                    t0Us, &scheduledFrames, callsSinceEmit, frames, _rate, tx.slot_closed,
+                    tx.last_deadline_us, &periodUs);
+            }
             callsSinceEmit = 0;
+            framesSinceEmit = 0;
 
             while (!atomic_load(&_stopEncoder) && !_link.interrupted) {
                 uint64_t now = nowUs();
@@ -825,6 +866,7 @@ static void *encoderMain(void *arg) {
                     winEagainBase = tx.eagain;
                     winDropsBase = tx.dropped_late;
                     winMaxStallUs = 0;
+                    ldac_abr_state abrBefore = abr;
                     int delta = ldac_abr_update(&abr, &win);
                     // The controller moves abr.tier speculatively at update time; a failed
                     // step below must roll that model back or the controller keeps deciding on
@@ -853,56 +895,70 @@ static void *encoderMain(void *arg) {
                             // explicitly anyway: never silent, never desynced. RT-safe path:
                             // atomics + one vtable query only, no NSLog/malloc/dispatch (Art. VI).
                             atomic_fetch_add_explicit(&_abrStepFailures, 1, memory_order_relaxed);
-                            // Query the encoder's authoritative target tier. The failed step was
-                            // rolled back inside ldac_rtp (target_tier = current_tier, so a
-                            // pending in-flight demotion stays demoted), and step_quality(e, 0)
-                            // returns that target's nominal kbps. Uncovered by make test: no
-                            // test hook may exist unless BTBRIDGE_TEST_HOOKS=1 (app/AppDelegate.m
-                            // only); proof is this inspection plus the structural unreachability
-                            // above (spec 015 T3 review F-2).
-                            int now = _codec->step_quality(_encoder, 0);
-                            int synced = -1;
-                            if (now > 0) {
-                                for (int i = 0; i < LDAC_ABR_NUM_TIERS; i++) {
-                                    if (ldac_abr_tier_kbps(i, _rate) == now) {
-                                        synced = i;
-                                        break;
+                            if (_codec == &a2dp_codec_ldac) {
+                                // Query the encoder's authoritative target tier. The failed step was
+                                // rolled back inside ldac_rtp (target_tier = current_tier, so a
+                                // pending in-flight demotion stays demoted), and step_quality(e, 0)
+                                // returns that target's nominal kbps. Uncovered by make test: no
+                                // test hook may exist unless BTBRIDGE_TEST_HOOKS=1 (app/AppDelegate.m
+                                // only); proof is this inspection plus the structural unreachability
+                                // above (spec 015 T3 review F-2).
+                                int now = _codec->step_quality(_encoder, 0);
+                                int synced = -1;
+                                if (now > 0) {
+                                    for (int i = 0; i < LDAC_ABR_NUM_TIERS; i++) {
+                                        if (ldac_abr_tier_kbps(i, _rate) == now) {
+                                            synced = i;
+                                            break;
+                                        }
                                     }
                                 }
-                            }
-                            if (synced >= 0) {
-                                // Undo the one transition ldac_abr_update counted for the step
-                                // that never reached the encoder, then adopt the real tier.
-                                if (delta > 0) {
-                                    if (abr.upgrades > 0U) abr.upgrades--;
+                                if (synced >= 0) {
+                                    // Undo the one transition ldac_abr_update counted for the step
+                                    // that never reached the encoder, then adopt the real tier.
+                                    if (delta > 0) {
+                                        if (abr.upgrades > 0U) abr.upgrades--;
+                                    } else {
+                                        if (abr.downgrades > 0U) abr.downgrades--;
+                                    }
+                                    abr.tier = synced;
+                                    abr.clean_streak = 0U;
+                                    abr.steady_windows = 0U;
+                                    abr.light_pressure_streak = 0U;
+                                    abr.last_was_upgrade = 0;
+                                    if (now > 0) {
+                                        atomic_store_explicit(&_abrBitrateKbps, now,
+                                                              memory_order_relaxed);
+                                    }
+                                    atomic_store_explicit(&_abrUpgrades, (uint64_t)abr.upgrades,
+                                                          memory_order_relaxed);
+                                    atomic_store_explicit(&_abrDowngrades, (uint64_t)abr.downgrades,
+                                                          memory_order_relaxed);
+                                    atomic_store_explicit(&_abrBackoff, (uint32_t)abr.penalty,
+                                                          memory_order_relaxed);
                                 } else {
-                                    if (abr.downgrades > 0U) abr.downgrades--;
+                                    // Unmappable answer: assume the worst tier so the model never
+                                    // plans a step the encoder may already be past. Downgrades from
+                                    // the MQ floor are no-ops (audio stays protected); upgrades are
+                                    // latched off for the session via abrUpgradeBlocked above.
+                                    abr.tier = LDAC_ABR_TIER_MQ;
+                                    abr.clean_streak = 0U;
+                                    abr.steady_windows = 0U;
+                                    abr.light_pressure_streak = 0U;
+                                    abr.last_was_upgrade = 0;
+                                    abrUpgradeBlocked = YES;
+                                    atomic_store_explicit(&_abrBackoff, (uint32_t)abr.penalty,
+                                                          memory_order_relaxed);
                                 }
-                                abr.tier = synced;
-                                abr.clean_streak = 0U;
-                                abr.steady_windows = 0U;
-                                abr.light_pressure_streak = 0U;
-                                abr.last_was_upgrade = 0;
+                            } else {
+                                // Non-LDAC codecs use their own bitrate scale; restore abrBefore,
+                                // query current target bitrate and latch upgrades off (RT-safe).
+                                abr = abrBefore;
+                                int now = _codec->step_quality(_encoder, 0);
                                 if (now > 0) {
                                     atomic_store_explicit(&_abrBitrateKbps, now,
                                                           memory_order_relaxed);
                                 }
-                                atomic_store_explicit(&_abrUpgrades, (uint64_t)abr.upgrades,
-                                                      memory_order_relaxed);
-                                atomic_store_explicit(&_abrDowngrades, (uint64_t)abr.downgrades,
-                                                      memory_order_relaxed);
-                                atomic_store_explicit(&_abrBackoff, (uint32_t)abr.penalty,
-                                                      memory_order_relaxed);
-                            } else {
-                                // Unmappable answer: assume the worst tier so the model never
-                                // plans a step the encoder may already be past. Downgrades from
-                                // the MQ floor are no-ops (audio stays protected); upgrades are
-                                // latched off for the session via abrUpgradeBlocked above.
-                                abr.tier = LDAC_ABR_TIER_MQ;
-                                abr.clean_streak = 0U;
-                                abr.steady_windows = 0U;
-                                abr.light_pressure_streak = 0U;
-                                abr.last_was_upgrade = 0;
                                 abrUpgradeBlocked = YES;
                                 atomic_store_explicit(&_abrBackoff, (uint32_t)abr.penalty,
                                                       memory_order_relaxed);
@@ -912,6 +968,14 @@ static void *encoderMain(void *arg) {
                         atomic_store_explicit(&_abrBackoff, (uint32_t)abr.penalty,
                                               memory_order_relaxed);
                     }
+                }
+            }
+            if (framesForNext) {
+                callFrames = framesForNext(_encoder);
+                if (callFrames < 1 || callFrames > frames) {
+                    [self encoderFailed:[NSString stringWithFormat:@"%s encoder reported invalid frame count",
+                                                                   _codec->name]];
+                    return;
                 }
             }
         }

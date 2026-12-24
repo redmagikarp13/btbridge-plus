@@ -157,6 +157,13 @@ typedef struct a2dp_codec_vtable {
     // be materialized by the query call itself when it lands on a packet boundary. Returns the
     // nominal TARGET bitrate in kbps (> 0), or -1 on error (NULL instance or invalid state).
     int (*step_quality)(a2dp_codec *e, int steps);
+    // Optional dynamic PCM frame count for the next encode() call; NULL for fixed-frame codecs.
+    // REAL-TIME CONTEXT: called from the pacing loop (constitution Art. VI) — must not
+    // allocate, block, log or take a lock.
+    // When non-NULL, `frames_per_call` is the maximum buffer capacity allocated by the engine,
+    // and this callback returns the samples per channel to pass into the next encode() call
+    // (must be in [1, frames_per_call]; anything outside that range is treated as a hard stop).
+    int (*frames_for_next)(a2dp_codec *e);
 } a2dp_codec_vtable;
 
 // The LDAC adapter, wrapping src/codec/ldac_rtp.c (src/codec/a2dp_codec_ldac.c). Not linked

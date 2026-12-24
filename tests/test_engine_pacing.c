@@ -28,8 +28,9 @@
 //   D. poll_timeout_ms & saturating arithmetic edges                = 13
 //   E. Negative controls / permanent mutation guards                =  5
 //   F. 1200-frame pacing/catch-up (12) & jitter headroom (10)       = 22
+//   G. variable frame sequence pacing (27) + sum/drift (2)          = 29
 //   [meta] self-count                                               =  1
-#define kExpectedAssertions 129
+#define kExpectedAssertions 158
 
 static int checks;
 static int failures;
@@ -475,6 +476,37 @@ static void test_section_f_large_frame_and_jitter(void) {
                   engine_pacing_jitter_frames(5000u, 0, 48000, 20000u, 1800u), 1800ULL);
 }
 
+static void test_section_g_variable_frames(void) {
+    static const int seq[] = {576, 720, 912, 1200, 2400, 1200, 912, 720, 576};
+    static const uint64_t want_periods[] = {
+        12000ULL, 15000ULL, 19000ULL, 25000ULL, 50000ULL, 25000ULL, 19000ULL, 15000ULL, 12000ULL,
+    };
+    const int rate = 48000;
+    const uint64_t t0 = 4000000ULL;
+    uint64_t sched = 0;
+    uint64_t prev = 0;
+    uint64_t cum_us = 0;
+    int closed = 0;
+
+    for (size_t i = 0; i < sizeof seq / sizeof seq[0]; i++) {
+        uint64_t period = 0;
+        uint64_t dl = engine_pacing_deadline_us(t0, &sched, seq[i], 1, rate, closed, prev, &period);
+        cum_us += want_periods[i];
+        char label[96];
+        snprintf(label, sizeof label, "var[%zu] frames=%d period_us", i, seq[i]);
+        expect_eq_u64(label, period, want_periods[i]);
+        snprintf(label, sizeof label, "var[%zu] frames=%d monotonic", i, seq[i]);
+        expect_true(label, dl > prev);
+        snprintf(label, sizeof label, "var[%zu] frames=%d cumulative deadline", i, seq[i]);
+        expect_eq_u64(label, dl - t0, cum_us);
+        prev = dl;
+        closed = 1;
+    }
+
+    expect_eq_u64("var total scheduled frames == 9216", sched, 9216ULL);
+    expect_eq_u64("var total elapsed us == 192000 (zero drift)", prev - t0, 192000ULL);
+}
+
 int main(void) {
     test_section_a_ldac();
     test_section_b_aptx_priming();
@@ -482,6 +514,7 @@ int main(void) {
     test_section_d_poll_and_saturation();
     test_section_e_negative_controls();
     test_section_f_large_frame_and_jitter();
+    test_section_g_variable_frames();
 
     int executed = checks + 1;
     checks++;
