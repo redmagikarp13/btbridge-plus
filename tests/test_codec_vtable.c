@@ -60,10 +60,10 @@
 // Total assertions main() must execute, counting the self-check itself. Breakdown, so a
 // future edit knows what it is changing: check_identity 9, check_geometry 13,
 // check_matches 17, check_select_config 57, check_create_encode 8, check_step_quality 21,
-// check_registry 65, [meta] 1.
+// check_registry 65, check_identity_key 16, [meta] 1.
 // The [meta] line below is what proves this number, not this comment: it compares the count
 // that actually ran against the define, and the T2 fix round caught two wrong guesses here.
-#define kExpectedAssertions 197
+#define kExpectedAssertions 213
 
 #define kSentinel 0xa5       // fills every output buffer before a call that may refuse
 #define kLenSentinel 0xa5a5u // fills *out_len before a call that may refuse
@@ -1007,6 +1007,50 @@ static void check_registry(void) {
     expect_long("[E] trailing registry reset clears count", (long)a2dp_codec_registered_count(), 0);
 }
 
+static void check_identity_key(void) {
+    char key[A2DP_CODEC_IDENTITY_KEY_CAP];
+
+    memset(key, kSentinel, sizeof key);
+    expect_long("[E] identity_key vendor LDAC succeeds",
+                a2dp_codec_identity_key(A2DP_CODEC_VENDOR, A2DP_VENDOR_SONY, A2DP_CODEC_LDAC, key, sizeof key), 1);
+    expect_str("[E] identity_key vendor LDAC format", key, "v:0000012d:00aa");
+
+    memset(key, kSentinel, sizeof key);
+    expect_long("[E] identity_key vendor aptX succeeds",
+                a2dp_codec_identity_key(A2DP_CODEC_VENDOR, A2DP_VENDOR_APTX, A2DP_CODEC_APTX, key, sizeof key), 1);
+    expect_str("[E] identity_key vendor aptX format", key, "v:0000004f:0001");
+
+    memset(key, kSentinel, sizeof key);
+    expect_long("[E] identity_key SBC succeeds",
+                a2dp_codec_identity_key(A2DP_CODEC_SBC, 0, 0, key, sizeof key), 1);
+    expect_str("[E] identity_key SBC format", key, "t:00");
+
+    memset(key, kSentinel, sizeof key);
+    expect_long("[E] identity_key AAC succeeds",
+                a2dp_codec_identity_key(A2DP_CODEC_AAC, 0, 0, key, sizeof key), 1);
+    expect_str("[E] identity_key AAC format", key, "t:02");
+
+    expect_long("[E] identity_key refuses NULL out",
+                a2dp_codec_identity_key(A2DP_CODEC_SBC, 0, 0, NULL, sizeof key), 0);
+    expect_long("[E] identity_key refuses cap == 0",
+                a2dp_codec_identity_key(A2DP_CODEC_SBC, 0, 0, key, 0), 0);
+
+    memset(key, kSentinel, sizeof key);
+    expect_long("[E] identity_key SBC truncates at cap == 4",
+                a2dp_codec_identity_key(A2DP_CODEC_SBC, 0, 0, key, 4), 0);
+    expect_long("[E] identity_key SBC truncation clears out[0]", key[0], '\0');
+
+    memset(key, kSentinel, sizeof key);
+    expect_long("[E] identity_key vendor truncates at cap == 15",
+                a2dp_codec_identity_key(A2DP_CODEC_VENDOR, A2DP_VENDOR_SONY, A2DP_CODEC_LDAC, key, 15), 0);
+    expect_long("[E] identity_key vendor truncation clears out[0]", key[0], '\0');
+
+    memset(key, kSentinel, sizeof key);
+    expect_long("[E] identity_key vendor fits exactly at cap == 16",
+                a2dp_codec_identity_key(A2DP_CODEC_VENDOR, A2DP_VENDOR_SONY, A2DP_CODEC_LDAC, key, 16), 1);
+    expect_str("[E] identity_key vendor exact-fit format", key, "v:0000012d:00aa");
+}
+
 int main(void) {
     check_identity();
     check_geometry();
@@ -1015,6 +1059,7 @@ int main(void) {
     check_create_encode();
     check_step_quality();
     check_registry();
+    check_identity_key();
 
     // Self-counting guard: `checks` reflects the assertions that actually ran, including on
     // the early-return paths above, so a regression that skips a whole group trips this.

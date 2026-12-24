@@ -7,6 +7,7 @@
 #include "a2dp_codec.h"
 
 #include <ctype.h>
+#include <stdio.h>
 
 #include "avdtp.h"
 
@@ -21,6 +22,19 @@ bool a2dp_codec_match_ids(const a2dp_codec_vtable *vt, const a2dp_codec_caps *c)
     // vendor fields for a vendor codec, so comparing them there would be meaningless.
     if (vt->codec_type != A2DP_CODEC_VENDOR) return true; // avdtp.h:44
     return c->vendor_id == vt->vendor_id && c->vendor_codec_id == vt->vendor_codec_id;
+}
+
+int a2dp_codec_identity_key(uint8_t codec_type, uint32_t vendor_id, uint16_t vendor_codec_id,
+                            char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    int n = (codec_type == A2DP_CODEC_VENDOR)
+                ? snprintf(out, cap, "v:%08x:%04x", vendor_id, (unsigned)vendor_codec_id)
+                : snprintf(out, cap, "t:%02x", (unsigned)codec_type);
+    if (n <= 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return 0;
+    }
+    return 1;
 }
 
 static const a2dp_codec_vtable *g_registry[A2DP_CODEC_REGISTRY_MAX];

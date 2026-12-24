@@ -30,6 +30,9 @@ typedef struct {
 // Delivered on the main queue. message is a short human-readable status or error.
 // Every failure leaves the engine Idle with the headphones handed back to macOS.
 @property(nonatomic, copy, nullable) void (^onStateChange)(BridgeState state, NSString *message);
+// Delivered on the main queue whenever a codec scan (start negotiation or explicit probe)
+// discovers one or more audio sink codec identity keys for an address.
+@property(nonatomic, copy, nullable) void (^onDiscoveredCodecs)(NSString *address, NSArray<NSString *> *codecKeys);
 @property(atomic, readonly) BridgeState state;
 
 #define BRIDGE_QUALITY_AUTO 3
@@ -41,8 +44,23 @@ typedef struct {
 // 96000 subject to what the codec and sink support; the Mac's built-in output is switched to it
 // while streaming and restored afterwards.
 // `codec` must outlive the session (a static vtable such as &a2dp_codec_ldac).
+// Same as startWithAddress:codec:quality:sampleRate:, with an ordered list of fallback vtable
+// pointers (boxed via NSValue valueWithPointer:) tried on the same signaling session only when
+// the sink's discovered endpoint list omits `codec`.
+- (void)startWithAddress:(NSString *)address
+                   codec:(const a2dp_codec_vtable *)codec
+          fallbackCodecs:(nullable NSArray<NSValue *> *)fallbackCodecs
+                 quality:(int)quality
+              sampleRate:(int)sampleRate;
+
 - (void)startWithAddress:(NSString *)address codec:(const a2dp_codec_vtable *)codec
                  quality:(int)quality sampleRate:(int)sampleRate;
+
+// Temporarily claims AVDTP signaling (without AVCTP) to enumerate the sink's audio codec
+// identity keys, then hands the device back to macOS. Delivers completion on the main queue.
+- (void)probeCodecsForAddress:(NSString *)address
+                   completion:(void (^)(NSArray<NSString *> * _Nullable keys, BOOL handedBack,
+                                        NSError * _Nullable error))completion;
 
 // Convenience wrapper: start with the LDAC adapter (&a2dp_codec_ldac). The public API the fork
 // shipped before the codec vtable existed, kept working unchanged as the default codec.

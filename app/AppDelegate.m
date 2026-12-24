@@ -38,6 +38,8 @@ extern void btbridge_register_extra_codecs(void);
 
 static NSString *const kDeviceKey = @"deviceAddress";
 static NSString *const kCodecKey = @"codec";
+static NSString *const kSupportedCodecsKey = @"supportedCodecsByDevice";
+static NSString *const kCodecByDeviceKey = @"codecByDevice";
 static NSString *const kQualityKey = @"quality";
 static NSString *const kRateKey = @"sampleRate";
 static NSString *const kShowBitrateKey = @"showBitrateInMenuBar";
@@ -76,6 +78,7 @@ static uint64_t monotonicNowUs(void) {
     NSMenuItem *_showBitrateItem;
     NSMenuItem *_toggle;
     NSMenu *_devicesMenu;
+    NSMenuItem *_detectCodecsItem;
     NSMenu *_codecMenu;
     NSMenuItem *_qualityItem;
     NSMenu *_qualityMenu;
@@ -121,6 +124,12 @@ static uint64_t monotonicNowUs(void) {
     __weak AppDelegate *weakSelf = self;
     _engine.onStateChange = ^(BridgeState state, NSString *message) {
         [weakSelf engineState:state message:message];
+    };
+    _engine.onDiscoveredCodecs = ^(NSString *address, NSArray<NSString *> *codecKeys) {
+        AppDelegate *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf saveSupportedCodecKeys:codecKeys forDevice:address];
+        [strongSelf refresh];
     };
 #ifdef BTBRIDGE_HAVE_EXTRA_CODECS
     btbridge_register_extra_codecs();
@@ -394,9 +403,49 @@ static uint64_t monotonicNowUs(void) {
 #endif
 }
 
+- (NSArray<NSString *> *)supportedCodecKeysForDevice:(NSString *)addr {
+    if (!addr.length) return @[];
+    NSDictionary *map = [NSUserDefaults.standardUserDefaults dictionaryForKey:kSupportedCodecsKey];
+    if (![map isKindOfClass:NSDictionary.class]) return @[];
+    NSArray *keys = map[normalizeBluetoothAddress(addr)];
+    if (![keys isKindOfClass:NSArray.class]) return @[];
+    return keys;
+}
+
+- (void)saveSupportedCodecKeys:(NSArray<NSString *> *)keys forDevice:(NSString *)addr {
+    if (!addr.length || keys.count == 0) return;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSDictionary *existing = [defaults dictionaryForKey:kSupportedCodecsKey];
+    NSMutableDictionary *map = [existing isKindOfClass:NSDictionary.class]
+                                   ? [existing mutableCopy]
+                                   : [NSMutableDictionary dictionary];
+    map[normalizeBluetoothAddress(addr)] = [keys copy];
+    [defaults setObject:map forKey:kSupportedCodecsKey];
+}
+
+- (nullable NSString *)codecKeyForVtable:(const a2dp_codec_vtable *)vt {
+    if (!vt) return nil;
+    char buf[A2DP_CODEC_IDENTITY_KEY_CAP];
+    if (!a2dp_codec_identity_key(vt->codec_type, vt->vendor_id, vt->vendor_codec_id, buf, sizeof buf)) {
+        return nil;
+    }
+    return @(buf);
+}
+
 - (NSString *)codecName {
     if (_codecOverride.length) return _codecOverride.lowercaseString;
-    NSString *name = [NSUserDefaults.standardUserDefaults stringForKey:kCodecKey];
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *selected = self.deviceAddress;
+    if (selected.length) {
+        NSDictionary *byDevice = [defaults dictionaryForKey:kCodecByDeviceKey];
+        if ([byDevice isKindOfClass:NSDictionary.class]) {
+            id devCodec = byDevice[normalizeBluetoothAddress(selected)];
+            if ([devCodec isKindOfClass:NSString.class] && [(NSString *)devCodec length]) {
+                return [(NSString *)devCodec lowercaseString];
+            }
+        }
+    }
+    NSString *name = [defaults stringForKey:kCodecKey];
     // No key written means the user never chose: use the first externally registered codec when
     // present, otherwise LDAC stays the default (spec 010 REQ-4). The stored value is normalised to
     // lower case so a legacy or externally-written mixed-case name ("LDAC", "aptX") still drives the
@@ -518,6 +567,12 @@ static uint64_t monotonicNowUs(void) {
     _devicesMenu.autoenablesItems = NO;
     devices.submenu = _devicesMenu;
     [_menu addItem:devices];
+
+    _detectCodecsItem = [[NSMenuItem alloc] initWithTitle:@"Detect codecs (interrupts audio)…"
+                                                   action:@selector(detectCodecs:)
+                                            keyEquivalent:@""];
+    _detectCodecsItem.target = self;
+    [_menu addItem:_detectCodecsItem];
 
     // Codec picker (spec 010 REQ-4). After Headphones, before the quality ladder: what you pick
     // here renames the rest of the menu.
@@ -649,6 +704,7 @@ static uint64_t monotonicNowUs(void) {
         _toggle.title = @"Start LDAC";
     }
     _toggle.enabled = !busy && (streaming || self.deviceAddress != nil);
+    _detectCodecsItem.enabled = !streaming && !busy && self.deviceAddress != nil && audioConnected;
 
     [_devicesMenu removeAllItems];
     NSString *selected = self.deviceAddress;
@@ -669,6 +725,7 @@ static uint64_t monotonicNowUs(void) {
         none.enabled = NO;
     }
 
+    NSArray<NSString *> *supported = [self supportedCodecKeysForDevice:selected];
     for (NSMenuItem *m in _codecMenu.itemArray) {
         const a2dp_codec_vtable *itemCodec = m.representedObject
                                                  ? [AppDelegate vtableForName:m.representedObject logFailure:NO]
@@ -676,8 +733,14 @@ static uint64_t monotonicNowUs(void) {
         BOOL match = (active != NULL && itemCodec == active) || [m.representedObject isEqual:codecName];
         m.state = match ? NSControlStateValueOn : NSControlStateValueOff;
         // Items with action == nil (the unavailable aptX row and its reason line) stay disabled
-        // always; valid items are locked during Connecting/Stopping to avoid a stop/start race.
-        m.enabled = (m.action != nil) && !busy;
+        // always; valid items are locked during Connecting/Stopping to avoid a stop/start race,
+        // and disabled when the selected device's cached endpoint list excludes them.
+        BOOL supportedByDevice = YES;
+        if (supported.count > 0 && itemCodec != NULL) {
+            NSString *itemKey = [self codecKeyForVtable:itemCodec];
+            if (itemKey && ![supported containsObject:itemKey]) supportedByDevice = NO;
+        }
+        m.enabled = (m.action != nil) && !busy && supportedByDevice;
     }
 
     // The quality item names the active codec; aptX, fixed-rate extra codecs, and non-LDAC
@@ -1091,18 +1154,67 @@ static uint64_t monotonicNowUs(void) {
         [self refresh];
         return;
     }
+    NSMutableArray<NSValue *> *fallbacks = [NSMutableArray array];
+    [fallbacks addObject:[NSValue valueWithPointer:&a2dp_codec_ldac]];
+    size_t regCount = a2dp_codec_registered_count();
+    for (size_t i = 0; i < regCount; i++) {
+        const a2dp_codec_vtable *vt = a2dp_codec_registered_at(i);
+        if (vt && vt->step_quality != NULL) [fallbacks addObject:[NSValue valueWithPointer:vt]];
+    }
+    for (size_t i = 0; i < regCount; i++) {
+        const a2dp_codec_vtable *vt = a2dp_codec_registered_at(i);
+        if (vt && vt->step_quality == NULL) [fallbacks addObject:[NSValue valueWithPointer:vt]];
+    }
+#ifdef BTBRIDGE_HAVE_APTX
+    if ([AppDelegate ffmpegPresent]) {
+        [fallbacks addObject:[NSValue valueWithPointer:&a2dp_codec_aptx]];
+    }
+#endif
     int quality = (codec != &a2dp_codec_ldac && codec->step_quality != NULL) ? BRIDGE_QUALITY_AUTO : self.quality;
-    [_engine startWithAddress:self.deviceAddress codec:codec quality:quality sampleRate:self.sampleRate];
+    [_engine startWithAddress:self.deviceAddress
+                        codec:codec
+               fallbackCodecs:fallbacks
+                      quality:quality
+                   sampleRate:self.sampleRate];
+}
+
+- (void)detectCodecs:(id)sender {
+    if (_state != BridgeStateIdle) return;
+    NSString *addr = self.deviceAddress;
+    if (!addr.length || ![self hasConnectedAudioDevice]) return;
+    __weak AppDelegate *weakSelf = self;
+    [_engine probeCodecsForAddress:addr
+                        completion:^(NSArray<NSString *> * _Nullable keys, BOOL handedBack,
+                                     NSError * _Nullable error) {
+                            AppDelegate *strongSelf = weakSelf;
+                            if (!strongSelf) return;
+                            if (keys.count > 0) {
+                                strongSelf->_message = handedBack
+                                                           ? @"Idle — codecs updated"
+                                                           : @"Idle — codecs updated (reconnect headphones manually)";
+                            } else if (error) {
+                                NSString *why = error.localizedDescription ?: @"unknown error";
+                                strongSelf->_message = handedBack
+                                                           ? [NSString stringWithFormat:@"Failed: %@", why]
+                                                           : [NSString stringWithFormat:@"Failed: %@ (reconnect headphones manually)", why];
+                            } else {
+                                strongSelf->_message = handedBack
+                                                           ? @"Idle — no audio codecs reported"
+                                                           : @"Idle — no audio codecs reported (reconnect headphones manually)";
+                            }
+                            [strongSelf refresh];
+                        }];
 }
 
 - (void)pickDevice:(NSMenuItem *)sender {
     [NSUserDefaults.standardUserDefaults setObject:sender.representedObject forKey:kDeviceKey];
+    _codecOverride = nil;
     _macCodecProbeGen++;
     [self clearMacCodecState];
-    [self refresh];
     if (_state == BridgeStateIdle) {
-        [self scheduleMacCodecProbeForce:YES];
+        [self scheduleMacCodecProbeForce:NO];
     }
+    [self refresh];
 }
 
 - (void)pickCodec:(NSMenuItem *)sender {
@@ -1113,12 +1225,29 @@ static uint64_t monotonicNowUs(void) {
         return;
     }
     if (_state == BridgeStateConnecting || _state == BridgeStateStopping) return;
+    const a2dp_codec_vtable *pickedVt = [AppDelegate vtableForName:picked logFailure:NO];
+    NSArray<NSString *> *supported = [self supportedCodecKeysForDevice:self.deviceAddress];
+    if (supported.count > 0 && pickedVt != NULL) {
+        NSString *pickedKey = [self codecKeyForVtable:pickedVt];
+        if (pickedKey && ![supported containsObject:pickedKey]) {
+            [self refresh];
+            return;
+        }
+    }
     NSString *prevName = self.codecName;
     const a2dp_codec_vtable *prevVt = [AppDelegate vtableForName:prevName logFailure:NO];
-    const a2dp_codec_vtable *pickedVt = [AppDelegate vtableForName:picked logFailure:NO];
     BOOL isSame = (prevVt != NULL && pickedVt == prevVt) || [picked.lowercaseString isEqualToString:prevName];
     _codecOverride = nil;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *selected = self.deviceAddress;
+    if (selected.length) {
+        NSDictionary *existing = [defaults dictionaryForKey:kCodecByDeviceKey];
+        NSMutableDictionary *byDevice = [existing isKindOfClass:NSDictionary.class]
+                                            ? [existing mutableCopy]
+                                            : [NSMutableDictionary dictionary];
+        byDevice[normalizeBluetoothAddress(selected)] = picked.lowercaseString;
+        [defaults setObject:byDevice forKey:kCodecByDeviceKey];
+    }
     [defaults setObject:picked forKey:kCodecKey];
     BOOL allows96k = ![picked.lowercaseString isEqualToString:@"aptx"] && (pickedVt == NULL || pickedVt == &a2dp_codec_ldac);
     if (!allows96k && self.sampleRate == 96000) {

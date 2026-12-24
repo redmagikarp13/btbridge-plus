@@ -78,6 +78,33 @@ static BOOL isBluetoothAddress(NSString *address) {
     return address && [re numberOfMatchesInString:address options:0 range:NSMakeRange(0, address.length)] == 1;
 }
 
+static NSString *codecKeyString(const a2dp_codec_vtable *vt) {
+    if (!vt) return nil;
+    char buf[A2DP_CODEC_IDENTITY_KEY_CAP];
+    if (!a2dp_codec_identity_key(vt->codec_type, vt->vendor_id, vt->vendor_codec_id, buf, sizeof buf)) {
+        return nil;
+    }
+    return @(buf);
+}
+
+static void resolveQualityForCodec(const a2dp_codec_vtable *codec, int requested,
+                                   int *outQuality, BOOL *outAuto) {
+    if (codec != &a2dp_codec_ldac && codec->step_quality != NULL) {
+        // External auto-ABR codecs do not use LDAC's tier index (0/1/2/4).
+        *outAuto = YES;
+        *outQuality = BRIDGE_QUALITY_AUTO;
+    } else if (requested == BRIDGE_QUALITY_AUTO && codec->step_quality != NULL) {
+        *outAuto = YES;
+        *outQuality = 1; // SQ initial tier
+    } else if (requested == BRIDGE_QUALITY_EXP_798 && codec->step_quality != NULL) {
+        *outAuto = NO;
+        *outQuality = BRIDGE_QUALITY_EXP_798;
+    } else {
+        *outAuto = NO;
+        *outQuality = (requested >= 0 && requested <= 2) ? requested : 0;
+    }
+}
+
 @interface BridgeEngine ()
 @property(atomic, readwrite) BridgeState state;
 @end
@@ -97,6 +124,8 @@ static BOOL isBluetoothAddress(NSString *address) {
     // buffers are allocated from those numbers so the pacing loop reads no vtable field and
     // allocates nothing.
     const a2dp_codec_vtable *_codec;
+    NSArray<NSValue *> *_fallbackCodecs;
+    NSString *_usedFallbackFrom;
     a2dp_codec *_encoder;
     int _framesPerCall; // PCM samples per channel one encode() call consumes (LDAC: 128)
     int _maxPacket;     // bytes encode() can produce; sizes _pkt
@@ -204,20 +233,39 @@ static BOOL isBluetoothAddress(NSString *address) {
     });
 }
 
+- (void)publishDiscoveredCodecs:(NSArray<NSString *> *)keys forAddress:(NSString *)address {
+    if (!address.length || keys.count == 0) return;
+    NSArray<NSString *> *keysCopy = [keys copy];
+    NSString *addrCopy = [address copy];
+    void (^cb)(NSString *, NSArray<NSString *> *) = self.onDiscoveredCodecs;
+    if (cb) dispatch_async(dispatch_get_main_queue(), ^{
+        cb(addrCopy, keysCopy);
+    });
+}
+
 #pragma mark - Start
 
 // Default-codec convenience wrapper: LDAC, the codec this fork shipped with. Delegates to the
 // codec-aware entry with the LDAC adapter, so the pre-vtable public API keeps working (REQ-2).
 - (void)startWithAddress:(NSString *)address quality:(int)quality sampleRate:(int)sampleRate {
-    [self startWithAddress:address codec:&a2dp_codec_ldac quality:quality sampleRate:sampleRate];
+    [self startWithAddress:address codec:&a2dp_codec_ldac fallbackCodecs:nil quality:quality sampleRate:sampleRate];
 }
 
 - (void)startWithAddress:(NSString *)address codec:(const a2dp_codec_vtable *)codec
                  quality:(int)quality sampleRate:(int)sampleRate {
+    [self startWithAddress:address codec:codec fallbackCodecs:nil quality:quality sampleRate:sampleRate];
+}
+
+- (void)startWithAddress:(NSString *)address
+                   codec:(const a2dp_codec_vtable *)codec
+          fallbackCodecs:(nullable NSArray<NSValue *> *)fallbackCodecs
+                 quality:(int)quality
+              sampleRate:(int)sampleRate {
     if (!codec) {
         NSLog(@"btbridge: start ignored, no codec vtable given");
         return;
     }
+    NSArray<NSValue *> *fallbacks = fallbackCodecs.count ? [fallbackCodecs copy] : nil;
     dispatch_async(_work, ^{
         if (self.state != BridgeStateIdle) {
             NSLog(@"btbridge: start ignored, engine is busy (state %ld)", (long)self.state);
@@ -228,20 +276,13 @@ static BOOL isBluetoothAddress(NSString *address) {
             return;
         }
         self->_codec = codec;
-        if (codec != &a2dp_codec_ldac && codec->step_quality != NULL) {
-            // External auto-ABR codecs do not use LDAC's tier index (0/1/2/4).
-            self->_autoQuality = YES;
-            self->_quality = BRIDGE_QUALITY_AUTO;
-        } else if (quality == BRIDGE_QUALITY_AUTO && codec->step_quality != NULL) {
-            self->_autoQuality = YES;
-            self->_quality = 1; // SQ initial tier
-        } else if (quality == BRIDGE_QUALITY_EXP_798 && codec->step_quality != NULL) {
-            self->_autoQuality = NO;
-            self->_quality = BRIDGE_QUALITY_EXP_798;
-        } else {
-            self->_autoQuality = NO;
-            self->_quality = (quality >= 0 && quality <= 2) ? quality : 0;
-        }
+        self->_fallbackCodecs = fallbacks;
+        self->_usedFallbackFrom = nil;
+        int resolvedQuality = 0;
+        BOOL resolvedAuto = NO;
+        resolveQualityForCodec(codec, quality, &resolvedQuality, &resolvedAuto);
+        self->_quality = resolvedQuality;
+        self->_autoQuality = resolvedAuto;
         self->_rate = sampleRate;
         [self report:BridgeStateConnecting message:@"Connecting…"];
         NSError *err;
@@ -251,21 +292,78 @@ static BOOL isBluetoothAddress(NSString *address) {
             [self report:BridgeStateIdle message:[@"Failed: " stringByAppendingString:why]];
             return;
         }
+        NSString *suffix = self->_usedFallbackFrom.length
+                               ? [NSString stringWithFormat:@" [fallback from %@]", self->_usedFallbackFrom]
+                               : @"";
         if (self->_autoQuality) {
             int kbps = atomic_load_explicit(&self->_abrBitrateKbps, memory_order_relaxed);
             [self report:BridgeStateStreaming
-                 message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · Auto (%d kbps)",
-                                                    codec->name, self->_rate / 1000.0, kbps]];
-        } else if (codec == &a2dp_codec_ldac && codec->step_quality != NULL) {
+                 message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · Auto (%d kbps)%@",
+                                                    self->_codec->name, self->_rate / 1000.0, kbps, suffix]];
+        } else if (self->_codec == &a2dp_codec_ldac && self->_codec->step_quality != NULL) {
             [self report:BridgeStateStreaming
-                 message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · %@", codec->name,
+                 message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · %@%@", self->_codec->name,
                                                     self->_rate / 1000.0,
-                                                    kQualityNames[self->_quality]]];
+                                                    kQualityNames[self->_quality], suffix]];
         } else {
             [self report:BridgeStateStreaming
-                 message:[NSString stringWithFormat:@"Streaming %s %.1f kHz", codec->name,
-                                                    self->_rate / 1000.0]];
+                 message:[NSString stringWithFormat:@"Streaming %s %.1f kHz%@", self->_codec->name,
+                                                    self->_rate / 1000.0, suffix]];
         }
+    });
+}
+
+- (void)probeCodecsForAddress:(NSString *)address
+                   completion:(void (^)(NSArray<NSString *> * _Nullable keys, BOOL handedBack,
+                                        NSError * _Nullable error))completion {
+    NSString *addrCopy = [address copy];
+    void (^done)(NSArray<NSString *> * _Nullable, BOOL, NSError * _Nullable) =
+        ^(NSArray<NSString *> * _Nullable keys, BOOL handedBack, NSError * _Nullable err) {
+            if (completion) dispatch_async(dispatch_get_main_queue(), ^{
+                completion(keys, handedBack, err);
+            });
+        };
+    dispatch_async(_work, ^{
+        if (self.state != BridgeStateIdle) {
+            done(nil, YES, engineError(@"engine is busy"));
+            return;
+        }
+        if (!isBluetoothAddress(addrCopy)) {
+            done(nil, YES, engineError(@"\"%@\" isn't a Bluetooth address", addrCopy));
+            return;
+        }
+        [self report:BridgeStateConnecting message:@"Detecting codecs…"];
+        NSError *err = nil;
+        ClassicSession *session = [[ClassicSession alloc] initWithName:@"btbridge.probe" error:&err];
+        if (!session) {
+            [self report:BridgeStateIdle message:@"Idle"];
+            done(nil, YES, err);
+            return;
+        }
+        NSUUID *device = [session lookupAddress:addrCopy connected:NULL error:&err];
+        if (!device) {
+            [self report:BridgeStateIdle message:@"Idle"];
+            done(nil, YES, err);
+            return;
+        }
+        L2CAPChannel *signaling = [session takeOverAVDTP:device error:&err];
+        if (!signaling) {
+            BOOL handedBack = !session.invalidated && [session handBack:device];
+            [self report:BridgeStateIdle message:@"Idle"];
+            done(nil, handedBack, err);
+            return;
+        }
+        A2DPLink *link = [[A2DPLink alloc] initWithDevice:device signaling:signaling];
+        NSArray<NSString *> *keys = [link discoverAllCodecKeysWithError:&err];
+        link = nil;
+        [session closeChannelTo:device psm:kPSMAVDTP];
+        signaling = nil;
+        BOOL handedBack = !session.invalidated && [session handBack:device];
+        if (keys.count > 0) {
+            [self publishDiscoveredCodecs:keys forAddress:addrCopy];
+        }
+        [self report:BridgeStateIdle message:@"Idle"];
+        done(keys, handedBack, err);
     });
 }
 
@@ -329,6 +427,8 @@ static BOOL isBluetoothAddress(NSString *address) {
     // bluetoothd frequently races PSM 25 in the background on connect, so a fresh ACL/signaling
     // takeover recovers automatically without forcing the user to click Start repeatedly.
     int64_t avctpRes = 0;
+    int allocFrames = _framesPerCall;
+    int allocPacket = _maxPacket;
     for (int attempt = 0; attempt < 3; attempt++) {
         if (attempt > 0) usleep(800 * 1000);
         L2CAPChannel *avctp = nil;
@@ -357,7 +457,66 @@ static BOOL isBluetoothAddress(NSString *address) {
         // vtable (A2DPLink.m startWithCodec:atRate:error:), so the engine names no codec here.
         _link = [[A2DPLink alloc] initWithDevice:_device signaling:_signaling];
         NSError *linkErr = nil;
-        if ([_link startWithCodec:_codec atRate:_rate error:&linkErr]) break;
+        BOOL started = [_link startWithCodec:_codec atRate:_rate error:&linkErr];
+        NSArray<NSString *> *discovered = _link.discoveredCodecKeys;
+        if (discovered.count > 0) {
+            [self publishDiscoveredCodecs:discovered forAddress:address];
+        }
+        if (!started && discovered.count > 0 && _fallbackCodecs.count > 0) {
+            NSString *wantedKey = codecKeyString(_codec);
+            if (wantedKey && ![discovered containsObject:wantedKey]) {
+                for (NSValue *val in _fallbackCodecs) {
+                    const a2dp_codec_vtable *cand = (const a2dp_codec_vtable *)val.pointerValue;
+                    if (!cand || cand == _codec) continue;
+                    NSString *candKey = codecKeyString(cand);
+                    if (!candKey || ![discovered containsObject:candKey]) continue;
+                    if (cand->frames_per_call <= 0 || cand->max_packet <= 0) continue;
+
+                    if (cand->frames_per_call > allocFrames) {
+                        float *newPcm = (float *)calloc(2 * (size_t)cand->frames_per_call, sizeof(float));
+                        if (!newPcm) continue;
+                        free(_pcm);
+                        _pcm = newPcm;
+                        allocFrames = cand->frames_per_call;
+                    }
+                    if (cand->max_packet > allocPacket) {
+                        uint8_t *newPkt = (uint8_t *)malloc((size_t)cand->max_packet);
+                        if (!newPkt) continue;
+                        free(_pkt);
+                        _pkt = newPkt;
+                        allocPacket = cand->max_packet;
+                    }
+
+                    int fbRate = (cand == &a2dp_codec_ldac) ? _rate : 48000;
+                    int fbQuality = 0;
+                    BOOL fbAuto = NO;
+                    resolveQualityForCodec(cand, _quality, &fbQuality, &fbAuto);
+                    if (fbRate != _rate && ![AudioDevices setNominalRate:fbRate of:builtIn]) {
+                        continue;
+                    }
+                    NSError *fbErr = nil;
+                    if ([_link startWithCodec:cand atRate:fbRate error:&fbErr]) {
+                        _usedFallbackFrom = @(_codec->name ?: "");
+                        _codec = cand;
+                        _rate = fbRate;
+                        _quality = fbQuality;
+                        _autoQuality = fbAuto;
+                        _framesPerCall = cand->frames_per_call;
+                        _maxPacket = cand->max_packet;
+                        started = YES;
+                        linkErr = nil;
+                        NSLog(@"btbridge: fallback from %@ to %s (%d Hz)",
+                              _usedFallbackFrom, cand->name ?: "", fbRate);
+                        break;
+                    }
+                    if (fbRate != _rate) {
+                        [AudioDevices setNominalRate:_rate of:builtIn];
+                    }
+                    linkErr = fbErr ?: linkErr;
+                }
+            }
+        }
+        if (started) break;
 
         NSString *desc = linkErr.localizedDescription ?: @"";
         BOOL transient = [desc rangeOfString:@"result 454"].location != NSNotFound
@@ -1436,6 +1595,8 @@ static void onAvrcpFrame(void *ctx, const avrcp_msg *msg, const uint8_t *raw, si
     _framesPerCall = 0;
     _maxPacket = 0;
     _codec = NULL;
+    _fallbackCodecs = nil;
+    _usedFallbackFrom = nil;
     if (_device) {
         _session.channelClosed = nil;
         _session.onInvalidated = nil;

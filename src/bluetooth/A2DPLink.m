@@ -111,6 +111,7 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
     const a2dp_codec_vtable *_codec;
     uint8_t _advInfo[A2DP_CODEC_MAX_CONFIG];
     size_t _advInfoLen;
+    NSArray<NSString *> *_discoveredCodecKeys;
 }
 
 - (instancetype)initWithDevice:(NSUUID *)device signaling:(L2CAPChannel *)signaling {
@@ -208,6 +209,48 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
     return @"accepted";
 }
 
+static void recordDiscoveredKey(NSMutableArray<NSString *> *keys, const a2dp_codec_caps *caps) {
+    char buf[A2DP_CODEC_IDENTITY_KEY_CAP];
+    if (!a2dp_codec_identity_key(caps->codec_type, caps->vendor_id, caps->vendor_codec_id, buf, sizeof buf)) {
+        return;
+    }
+    NSString *key = @(buf);
+    if (![keys containsObject:key]) [keys addObject:key];
+}
+
+- (NSArray<NSString *> *)discoveredCodecKeys {
+    return _discoveredCodecKeys ?: @[];
+}
+
+- (nullable NSArray<NSString *> *)discoverAllCodecKeysWithError:(NSError **)error {
+    uint8_t resp[AVDTP_MAX_SIGNAL];
+    size_t rlen = 0;
+    if (avdtp_request(&_av, AVDTP_DISCOVER, NULL, 0, resp, &rlen, 3000) != AVDTP_MSG_ACCEPT) {
+        _discoveredCodecKeys = @[];
+        if (error) {
+            *error = [NSError errorWithDomain:@"A2DPLink"
+                                         code:1
+                                     userInfo:@{NSLocalizedDescriptionKey : @"AVDTP endpoint discovery failed"}];
+        }
+        return nil;
+    }
+    avdtp_sep seps[16];
+    size_t n = avdtp_parse_discover(resp, rlen, seps, 16);
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    for (size_t i = 0; i < n; i++) {
+        if (seps[i].media_type != 0 || !seps[i].is_sink) continue;
+        uint8_t arg = (uint8_t)(seps[i].seid << 2);
+        int t = avdtp_request(&_av, AVDTP_GET_ALL_CAPABILITIES, &arg, 1, resp, &rlen, 3000);
+        if (t != AVDTP_MSG_ACCEPT) t = avdtp_request(&_av, AVDTP_GET_CAPABILITIES, &arg, 1, resp, &rlen, 3000);
+        a2dp_codec_caps tmpCaps;
+        if (t != AVDTP_MSG_ACCEPT || !avdtp_parse_codec(resp, rlen, &tmpCaps)) continue;
+        recordDiscoveredKey(keys, &tmpCaps);
+    }
+    NSArray<NSString *> *result = [keys copy];
+    _discoveredCodecKeys = result;
+    return result;
+}
+
 // Finds the sink's endpoint for one codec and its capabilities. Returns its SEID, or 0 with
 // *error set. Which endpoint it is gets decided by identity - codec_type plus, for a vendor
 // codec, the two ids (src/codec/a2dp_codec.c) - never by a display name, so renaming what
@@ -218,18 +261,26 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
     uint8_t resp[AVDTP_MAX_SIGNAL];
     size_t rlen = 0;
     if (avdtp_request(&_av, AVDTP_DISCOVER, NULL, 0, resp, &rlen, 3000) != AVDTP_MSG_ACCEPT) {
+        _discoveredCodecKeys = @[];
         if (error) *error = linkError(@"the headphones didn't answer endpoint discovery");
         return 0;
     }
     avdtp_sep seps[16];
     size_t n = avdtp_parse_discover(resp, rlen, seps, 16);
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    uint8_t matchedSeid = 0;
+    a2dp_codec_caps matchedCaps;
+    memset(&matchedCaps, 0, sizeof matchedCaps);
     BOOL busy = NO;
     for (size_t i = 0; i < n; i++) {
         if (seps[i].media_type != 0 || !seps[i].is_sink) continue;
         uint8_t arg = (uint8_t)(seps[i].seid << 2);
         int t = avdtp_request(&_av, AVDTP_GET_ALL_CAPABILITIES, &arg, 1, resp, &rlen, 3000);
         if (t != AVDTP_MSG_ACCEPT) t = avdtp_request(&_av, AVDTP_GET_CAPABILITIES, &arg, 1, resp, &rlen, 3000);
-        if (t != AVDTP_MSG_ACCEPT || !avdtp_parse_codec(resp, rlen, caps) || !codec->matches(codec, caps)) continue;
+        a2dp_codec_caps tmpCaps;
+        if (t != AVDTP_MSG_ACCEPT || !avdtp_parse_codec(resp, rlen, &tmpCaps)) continue;
+        recordDiscoveredKey(keys, &tmpCaps);
+        if (!codec->matches(codec, &tmpCaps)) continue;
         if (seps[i].in_use) {
             busy = YES;
             continue;
@@ -239,8 +290,16 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
         // is the `< 2` this line carried before the vtable existed.
         // SOFT refusal (plan D-9b): skip the SEID and set no *error, so the text the user gets
         // stays the one below. The adapter repeats the same gate as A2DP_REFUSE_CAPS_TOO_SHORT.
-        if (caps->info_len < a2dp_codec_min_caps_len(codec)) continue;
-        return seps[i].seid;
+        if (tmpCaps.info_len < a2dp_codec_min_caps_len(codec)) continue;
+        if (matchedSeid == 0) {
+            matchedSeid = seps[i].seid;
+            matchedCaps = tmpCaps;
+        }
+    }
+    _discoveredCodecKeys = [keys copy];
+    if (matchedSeid != 0) {
+        if (caps) *caps = matchedCaps;
+        return matchedSeid;
     }
     if (error) {
         NSString *codecName = codecDisplayName(codec);

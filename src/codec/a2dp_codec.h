@@ -186,6 +186,13 @@ static inline size_t a2dp_codec_min_caps_len(const a2dp_codec_vtable *vt) {
     return vt->min_caps_info_len ? vt->min_caps_info_len : vt->max_config_len;
 }
 
+// Formats a stable identity key for one A2DP codec tuple ("v:%08x:%04x" for vendor codecs,
+// "t:%02x" otherwise). Returns 1 on success, or 0 (clearing out[0] when possible) if out is
+// NULL or cap cannot hold the formatted key plus its NUL terminator.
+#define A2DP_CODEC_IDENTITY_KEY_CAP 24
+int a2dp_codec_identity_key(uint8_t codec_type, uint32_t vendor_id, uint16_t vendor_codec_id,
+                            char *out, size_t cap);
+
 // Fixed-capacity registry for externally supplied codec vtables. Zero dynamic allocation:
 // callers register static vtables at startup, and lookups fall back cleanly when empty.
 #define A2DP_CODEC_REGISTRY_MAX 8

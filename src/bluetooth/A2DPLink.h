@@ -37,6 +37,15 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) int mediaFd;
 @property(nonatomic, readonly) uint16_t mediaMTU;
 
+// Identity keys (a2dp_codec_identity_key) of audio sink endpoints observed during the most recent
+// discoverAllCodecKeysWithError: or findEndpointForCodec: scan. Empty until a scan runs.
+@property(nonatomic, readonly, copy) NSArray<NSString *> *discoveredCodecKeys;
+
+// Runs AVDTP DISCOVER and GET_ALL_CAPABILITIES/GET_CAPABILITIES on every audio sink endpoint,
+// records unique identity keys in discoveredCodecKeys, and returns them without sending
+// SET_CONFIGURATION or opening a media channel.
+- (nullable NSArray<NSString *> *)discoverAllCodecKeysWithError:(NSError **)error;
+
 // Becomes YES if the sink closes or suspends the stream on its own.
 @property(atomic, readonly) BOOL interrupted;
 
