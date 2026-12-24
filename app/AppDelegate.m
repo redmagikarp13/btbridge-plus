@@ -300,19 +300,23 @@ static NSString *const kRateKey = @"sampleRate";
     // here renames the rest of the menu.
     NSMenuItem *codec = [[NSMenuItem alloc] initWithTitle:@"Codec" action:nil keyEquivalent:@""];
     _codecMenu = [NSMenu new];
+    // AppKit re-enables items with non-nil action unless autoenablesItems is NO (no validateMenuItem:).
+    _codecMenu.autoenablesItems = NO;
     NSArray *codecTitles = @[ @"LDAC", @"aptX (classic, 384 kbps)" ];
     NSArray *codecNames = @[ @"ldac", @"aptx" ];
     for (NSUInteger i = 0; i < codecTitles.count; i++) {
         NSMenuItem *m = [[NSMenuItem alloc] initWithTitle:codecTitles[i] action:@selector(pickCodec:) keyEquivalent:@""];
         m.target = self;
         m.representedObject = codecNames[i];
-        if (i == 1 && ![AppDelegate ffmpegPresent]) {
+        if ([codecNames[i] isEqualToString:@"aptx"] && ![AppDelegate ffmpegPresent]) {
             // Without libavcodec (build-time or runtime) the aptX item is added disabled with the
             // reason line under it, never dropped: the user sees the option exists and why this
             // binary cannot offer it (spec 010 REQ-4/REQ-6, mirroring the tone's refusal that
             // names pkg-config). NSMenuItem.subtitle would fit better but needs macOS 14.4
             // (MIN_MACOS is 14.2), so the reason is a second disabled item.
             m.enabled = NO;
+            m.action = nil;
+            m.target = nil;
             [_codecMenu addItem:m];
             NSMenuItem *why = [[NSMenuItem alloc] initWithTitle:@"aptX unavailable: build with ffmpeg (pkg-config libavcodec)"
                                                          action:nil
@@ -360,6 +364,7 @@ static NSString *const kRateKey = @"sampleRate";
 
     NSMenuItem *rate = [[NSMenuItem alloc] initWithTitle:@"Sample Rate" action:nil keyEquivalent:@""];
     _rateMenu = [NSMenu new];
+    _rateMenu.autoenablesItems = NO;
     for (NSNumber *hz in @[ @48000, @96000 ]) {
         NSMenuItem *r = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"%d kHz", hz.intValue / 1000]
                                                    action:@selector(pickRate:)
@@ -492,14 +497,19 @@ static NSString *const kRateKey = @"sampleRate";
 }
 
 - (void)pickCodec:(NSMenuItem *)sender {
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSString *picked = sender.representedObject;
+    if (!picked) return;
+    if ([picked.lowercaseString isEqualToString:@"aptx"] && ![AppDelegate ffmpegPresent]) {
+        [self refresh];
+        return;
+    }
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     [defaults setObject:picked forKey:kCodecKey];
     const a2dp_codec_vtable *vt = [AppDelegate vtableForName:picked logFailure:NO];
     BOOL allows96k = ![picked.lowercaseString isEqualToString:@"aptx"] && (vt == NULL || vt == &a2dp_codec_ldac);
     if (!allows96k && self.sampleRate == 96000) {
-        // Active codecs without 96 kHz support (including aptX even when unavailable) clamp the
-        // saved rate to 48 kHz: the UI owns the (codec, rate) pair, not the engine (spec 010 REQ-4).
+        // Active codecs without 96 kHz support clamp the saved rate to 48 kHz: the UI owns the
+        // (codec, rate) pair, not the engine (spec 010 REQ-4).
         [defaults setInteger:48000 forKey:kRateKey];
     }
     [self refresh];
