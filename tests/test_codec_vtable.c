@@ -60,10 +60,10 @@
 // Total assertions main() must execute, counting the self-check itself. Breakdown, so a
 // future edit knows what it is changing: check_identity 9, check_geometry 13,
 // check_matches 17, check_select_config 57, check_create_encode 8, check_step_quality 21,
-// check_registry 65, check_identity_key 16, [meta] 1.
+// check_registry 65, check_identity_key 22, [meta] 1.
 // The [meta] line below is what proves this number, not this comment: it compares the count
 // that actually ran against the define, and the T2 fix round caught two wrong guesses here.
-#define kExpectedAssertions 213
+#define kExpectedAssertions 219
 
 #define kSentinel 0xa5       // fills every output buffer before a call that may refuse
 #define kLenSentinel 0xa5a5u // fills *out_len before a call that may refuse
@@ -1030,15 +1030,30 @@ static void check_identity_key(void) {
                 a2dp_codec_identity_key(A2DP_CODEC_AAC, 0, 0, key, sizeof key), 1);
     expect_str("[E] identity_key AAC format", key, "t:02");
 
+    memset(key, kSentinel, sizeof key);
+    expect_long("[E] identity_key SBC ignores non-zero vendor fields",
+                a2dp_codec_identity_key(A2DP_CODEC_SBC, A2DP_VENDOR_SONY, A2DP_CODEC_LDAC, key, sizeof key), 1);
+    expect_str("[E] identity_key SBC format ignores vendor fields", key, "t:00");
+
     expect_long("[E] identity_key refuses NULL out",
                 a2dp_codec_identity_key(A2DP_CODEC_SBC, 0, 0, NULL, sizeof key), 0);
     expect_long("[E] identity_key refuses cap == 0",
                 a2dp_codec_identity_key(A2DP_CODEC_SBC, 0, 0, key, 0), 0);
 
     memset(key, kSentinel, sizeof key);
+    expect_long("[E] identity_key SBC truncates at cap == 1",
+                a2dp_codec_identity_key(A2DP_CODEC_SBC, 0, 0, key, 1), 0);
+    expect_long("[E] identity_key SBC cap == 1 clears out[0]", key[0], '\0');
+
+    memset(key, kSentinel, sizeof key);
     expect_long("[E] identity_key SBC truncates at cap == 4",
                 a2dp_codec_identity_key(A2DP_CODEC_SBC, 0, 0, key, 4), 0);
     expect_long("[E] identity_key SBC truncation clears out[0]", key[0], '\0');
+
+    memset(key, kSentinel, sizeof key);
+    expect_long("[E] identity_key SBC fits exactly at cap == 5",
+                a2dp_codec_identity_key(A2DP_CODEC_SBC, 0, 0, key, 5), 1);
+    expect_str("[E] identity_key SBC exact-fit format", key, "t:00");
 
     memset(key, kSentinel, sizeof key);
     expect_long("[E] identity_key vendor truncates at cap == 15",

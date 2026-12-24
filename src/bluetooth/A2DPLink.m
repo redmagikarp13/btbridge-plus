@@ -464,6 +464,7 @@ static void recordDiscoveredKey(NSMutableArray<NSString *> *keys, const a2dp_cod
             NSString *prefix = [NSString stringWithFormat:@"%@ SET_CONFIGURATION: ", codecName];
             *error = linkError([prefix stringByAppendingString:self.lastOutcome]);
         }
+        [self abortPartialStream:NO];
         return NO;
     }
     _remoteSEID = seid;
@@ -479,26 +480,46 @@ static void recordDiscoveredKey(NSMutableArray<NSString *> *keys, const a2dp_cod
     uint8_t acp = (uint8_t)(seid << 2);
     if ([self request:AVDTP_OPEN payload:&acp len:1] != AVDTP_MSG_ACCEPT) {
         if (error) *error = linkError([@"AVDTP OPEN: " stringByAppendingString:self.lastOutcome]);
+        [self abortPartialStream:NO];
         return NO;
     }
 
     _media = [_mediaSession openMediaChannelTo:_device psm:kPSMAVDTP error:error];
-    if (!_media) return NO;
+    if (!_media) {
+        [self abortPartialStream:YES];
+        return NO;
+    }
     if (_media.outMTU < (unsigned)codec->min_media_mtu) {
         if (error)
             *error = linkError(
                 [NSString stringWithFormat:@"the headphones' packet size (%u bytes) is too small for %@",
                                            _media.outMTU, codecName]);
+        [self abortPartialStream:YES];
         return NO;
     }
 
     if ([self request:AVDTP_START payload:&acp len:1] != AVDTP_MSG_ACCEPT) {
         if (error) *error = linkError([@"AVDTP START: " stringByAppendingString:self.lastOutcome]);
+        [self abortPartialStream:YES];
         return NO;
     }
     _streaming = YES;
     [self startServiceThread];
     return YES;
+}
+
+// Releases partial stream state after a failed startWithCodec: without touching _signaling, so a
+// fallback attempt can reuse the same signaling channel cleanly.
+- (void)abortPartialStream:(BOOL)opened {
+    if (_remoteSEID) {
+        uint8_t acp = (uint8_t)(_remoteSEID << 2);
+        [self request:(opened ? AVDTP_CLOSE : AVDTP_ABORT) payload:&acp len:1];
+        _remoteSEID = 0;
+    }
+    if (_media && !_mediaBorrowedSession) [_mediaSession closeChannelTo:_device psm:kPSMAVDTP];
+    _media = nil;
+    _mediaSession = nil;
+    _mediaBorrowedSession = NO;
 }
 
 #pragma mark - Reading the configuration back

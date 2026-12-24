@@ -492,6 +492,8 @@ static void resolveQualityForCodec(const a2dp_codec_vtable *codec, int requested
                     BOOL fbAuto = NO;
                     resolveQualityForCodec(cand, _quality, &fbQuality, &fbAuto);
                     if (fbRate != _rate && ![AudioDevices setNominalRate:fbRate of:builtIn]) {
+                        NSLog(@"btbridge: failed to set built-in rate to %d Hz for fallback %s, skipping",
+                              fbRate, cand->name ?: "");
                         continue;
                     }
                     NSError *fbErr = nil;
@@ -509,8 +511,9 @@ static void resolveQualityForCodec(const a2dp_codec_vtable *codec, int requested
                               _usedFallbackFrom, cand->name ?: "", fbRate);
                         break;
                     }
-                    if (fbRate != _rate) {
-                        [AudioDevices setNominalRate:_rate of:builtIn];
+                    if (fbRate != _rate && ![AudioDevices setNominalRate:_rate of:builtIn]) {
+                        NSLog(@"btbridge: failed to restore built-in rate to %d Hz after fallback %s failed",
+                              _rate, cand->name ?: "");
                     }
                     linkErr = fbErr ?: linkErr;
                 }

@@ -407,8 +407,14 @@ static uint64_t monotonicNowUs(void) {
     if (!addr.length) return @[];
     NSDictionary *map = [NSUserDefaults.standardUserDefaults dictionaryForKey:kSupportedCodecsKey];
     if (![map isKindOfClass:NSDictionary.class]) return @[];
-    NSArray *keys = map[normalizeBluetoothAddress(addr)];
-    if (![keys isKindOfClass:NSArray.class]) return @[];
+    NSArray *raw = map[normalizeBluetoothAddress(addr)];
+    if (![raw isKindOfClass:NSArray.class]) return @[];
+    NSMutableArray<NSString *> *keys = [NSMutableArray arrayWithCapacity:raw.count];
+    for (id entry in raw) {
+        if ([entry isKindOfClass:NSString.class] && [(NSString *)entry length] > 0) {
+            [keys addObject:entry];
+        }
+    }
     return keys;
 }
 
@@ -1187,7 +1193,7 @@ static uint64_t monotonicNowUs(void) {
                         completion:^(NSArray<NSString *> * _Nullable keys, BOOL handedBack,
                                      NSError * _Nullable error) {
                             AppDelegate *strongSelf = weakSelf;
-                            if (!strongSelf) return;
+                            if (!strongSelf || strongSelf->_state != BridgeStateIdle) return;
                             if (keys.count > 0) {
                                 strongSelf->_message = handedBack
                                                            ? @"Idle — codecs updated"
@@ -1212,7 +1218,7 @@ static uint64_t monotonicNowUs(void) {
     _macCodecProbeGen++;
     [self clearMacCodecState];
     if (_state == BridgeStateIdle) {
-        [self scheduleMacCodecProbeForce:NO];
+        [self scheduleMacCodecProbeForce:YES];
     }
     [self refresh];
 }
