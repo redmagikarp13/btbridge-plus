@@ -14,9 +14,10 @@
 //   D. Upgrade cadence (12-2*tier) & noise reset   = 27
 //   E. Exponential backoff, ceiling, HQ cap & 40w  = 108
 //   F. Guards, neutral reset & non-cumulative      = 70
+//   G. Pre-blocked HQ cap (<=660 kbps mode)        = 119
 //   [meta] self-count                              =  1
-// Total                                            = 296
-#define kExpectedAssertions 296
+// Total                                            = 415
+#define kExpectedAssertions 415
 
 static int checks;
 static int failures;
@@ -533,6 +534,57 @@ static void test_section_f_guards_and_non_cumulative(void) {
     expect_eq_i("6th clean after stall reset upgrades", ldac_abr_update(&s, &kCleanWin), 1);
 }
 
+static void test_section_g_cap_below_hq(void) {
+    ldac_abr_state s;
+    ldac_abr_init(&s);
+    s.blocked_tier = LDAC_ABR_TIER_HQ;
+
+    expect_eq_i("cap660 init tier == SQ (1)", s.tier, LDAC_ABR_TIER_SQ);
+    expect_eq_i("cap660 init kbps == 660", ldac_abr_tier_kbps(s.tier, 48000), 660);
+    expect_eq_i("cap660 blocked_tier == HQ (0)", s.blocked_tier, LDAC_ABR_TIER_HQ);
+
+    // 60 consecutive clean windows (including warmup): never climbs to HQ.
+    for (int i = 0; i < 60; i++) {
+        expect_eq_i("cap660 clean holds at SQ", ldac_abr_update(&s, &kCleanWin), 0);
+    }
+    expect_eq_i("cap660 still SQ after 60w clean", s.tier, LDAC_ABR_TIER_SQ);
+    expect_eq_i("cap660 still 660 kbps after 60w clean", ldac_abr_tier_kbps(s.tier, 48000), 660);
+    expect_eq_u32("cap660 zero upgrades from SQ", s.upgrades, 0);
+
+    // Congestion descends normally: SQ -> Q0 -> Q1 -> MQ (660 -> 492 -> 396 -> 330).
+    ldac_abr_window cong = {31, 0, 2, 4000};
+    expect_eq_i("cap660 drop 660 -> 492", ldac_abr_update(&s, &cong), -1);
+    expect_eq_i("cap660 tier == Q0", s.tier, LDAC_ABR_TIER_Q0);
+    expect_eq_i("cap660 kbps == 492", ldac_abr_tier_kbps(s.tier, 48000), 492);
+    expect_eq_i("cap660 drop 492 -> 396", ldac_abr_update(&s, &cong), -1);
+    expect_eq_i("cap660 tier == Q1", s.tier, LDAC_ABR_TIER_Q1);
+    expect_eq_i("cap660 kbps == 396", ldac_abr_tier_kbps(s.tier, 48000), 396);
+    expect_eq_i("cap660 drop 396 -> 330", ldac_abr_update(&s, &cong), -1);
+    expect_eq_i("cap660 tier == MQ", s.tier, LDAC_ABR_TIER_MQ);
+    expect_eq_i("cap660 kbps == 330", ldac_abr_tier_kbps(s.tier, 48000), 330);
+    expect_eq_i("cap660 floor clamp at MQ", ldac_abr_update(&s, &cong), 0);
+    expect_eq_i("cap660 still MQ at floor", s.tier, LDAC_ABR_TIER_MQ);
+
+    // Clean recovery climbs MQ -> Q1 -> Q0 -> SQ (330 -> 396 -> 492 -> 660).
+    expect_eq_i("cap660 climb 330 -> 396 (4w)", run_windows(&s, kCleanWin, 4), 1);
+    expect_eq_i("cap660 recovered to Q1", s.tier, LDAC_ABR_TIER_Q1);
+    expect_eq_i("cap660 recovered kbps == 396", ldac_abr_tier_kbps(s.tier, 48000), 396);
+    expect_eq_i("cap660 climb 396 -> 492 (6w)", run_windows(&s, kCleanWin, 6), 1);
+    expect_eq_i("cap660 recovered to Q0", s.tier, LDAC_ABR_TIER_Q0);
+    expect_eq_i("cap660 recovered kbps == 492", ldac_abr_tier_kbps(s.tier, 48000), 492);
+    expect_eq_i("cap660 climb 492 -> 660 (8w)", run_windows(&s, kCleanWin, 8), 1);
+    expect_eq_i("cap660 recovered to SQ", s.tier, LDAC_ABR_TIER_SQ);
+    expect_eq_i("cap660 recovered kbps == 660", ldac_abr_tier_kbps(s.tier, 48000), 660);
+
+    // 30 more consecutive clean windows stop at SQ and never climb to HQ.
+    for (int i = 0; i < 30; i++) {
+        expect_eq_i("cap660 post-recovery clean holds at SQ", ldac_abr_update(&s, &kCleanWin), 0);
+    }
+    expect_eq_i("cap660 still SQ after 30w post-recovery", s.tier, LDAC_ABR_TIER_SQ);
+    expect_eq_i("cap660 still 660 kbps post-recovery", ldac_abr_tier_kbps(s.tier, 48000), 660);
+    expect_eq_i("cap660 blocked_tier remains HQ", s.blocked_tier, LDAC_ABR_TIER_HQ);
+}
+
 int main(void) {
     test_section_a_rates_and_init();
     test_section_b_warmup();
@@ -540,6 +592,7 @@ int main(void) {
     test_section_d_upgrade_and_noise_reset();
     test_section_e_exponential_backoff();
     test_section_f_guards_and_non_cumulative();
+    test_section_g_cap_below_hq();
 
     int executed = checks + 1;
     checks++;

@@ -280,12 +280,12 @@ static uint64_t monotonicNowUs(void) {
 }
 
 - (int)quality {
-    // Valid range is 0..BRIDGE_QUALITY_EXP_798 (3 = Adaptive/Auto, 4 = Experimental 798 kbps).
-    // Missing key defaults to Auto; an explicitly saved 0 (HQ 990) is preserved.
+    // Valid range is 0..BRIDGE_QUALITY_AUTO_CAP_660 (3 = Auto, 4 = Experimental 798 kbps,
+    // 5 = Auto <= 660 kbps). Missing key defaults to Auto; an explicitly saved 0 (HQ 990) is preserved.
     NSNumber *raw = [NSUserDefaults.standardUserDefaults objectForKey:kQualityKey];
     if (!raw || ![raw isKindOfClass:NSNumber.class]) return BRIDGE_QUALITY_AUTO;
     NSInteger q = raw.integerValue;
-    return (q >= 0 && q <= BRIDGE_QUALITY_EXP_798) ? (int)q : BRIDGE_QUALITY_AUTO;
+    return (q >= 0 && q <= BRIDGE_QUALITY_AUTO_CAP_660) ? (int)q : BRIDGE_QUALITY_AUTO;
 }
 
 - (int)sampleRate {
@@ -537,7 +537,11 @@ static uint64_t monotonicNowUs(void) {
         if (outQuality) *outQuality = BRIDGE_QUALITY_EXP_798;
         return YES;
     }
-    NSLog(@"BTBridge: unknown quality \"%@\" (valid: 0, 1, 2, 3, auto, 4, 798, exp)", arg);
+    if ([key isEqualToString:@"5"] || [key isEqualToString:@"auto660"]) {
+        if (outQuality) *outQuality = BRIDGE_QUALITY_AUTO_CAP_660;
+        return YES;
+    }
+    NSLog(@"BTBridge: unknown quality \"%@\" (valid: 0, 1, 2, 3, auto, 4, 798, exp, 5, auto660)", arg);
     return NO;
 }
 #endif
@@ -638,10 +642,20 @@ static uint64_t monotonicNowUs(void) {
     [_qualityMenu addItem:_aptxNote];
     NSArray *names = @[ @"High (990 kbps)", @"Standard (660 kbps)", @"Connection-first (330 kbps)",
                         @"Adaptive (Auto)", @"Experimental (798 kbps)" ];
-    for (NSUInteger i = 0; i < names.count; i++) {
-        NSMenuItem *q = [[NSMenuItem alloc] initWithTitle:names[i] action:@selector(pickQuality:) keyEquivalent:@""];
+    NSArray<NSDictionary<NSString *, id> *> *qualities = @[
+        @{@"title" : names[0], @"tag" : @0},
+        @{@"title" : names[1], @"tag" : @1},
+        @{@"title" : names[2], @"tag" : @2},
+        @{@"title" : names[3], @"tag" : @(BRIDGE_QUALITY_AUTO)},
+        @{@"title" : @"Auto (≤660 kbps)", @"tag" : @(BRIDGE_QUALITY_AUTO_CAP_660)},
+        @{@"title" : names[4], @"tag" : @(BRIDGE_QUALITY_EXP_798)},
+    ];
+    for (NSDictionary<NSString *, id> *entry in qualities) {
+        NSMenuItem *q = [[NSMenuItem alloc] initWithTitle:entry[@"title"]
+                                                   action:@selector(pickQuality:)
+                                            keyEquivalent:@""];
         q.target = self;
-        q.tag = (NSInteger)i;
+        q.tag = [entry[@"tag"] integerValue];
         [_qualityMenu addItem:q];
     }
     quality.submenu = _qualityMenu;
@@ -850,7 +864,12 @@ static uint64_t monotonicNowUs(void) {
     if (c.abrBitrateKbps > 0 && c.abrBitrateKbps != _lastBarAbrKbps) {
         _lastBarAbrKbps = c.abrBitrateKbps;
         if (_message != nil) {
-            NSRange r = [_message rangeOfString:@"Auto ("];
+            NSRange r = [_message rangeOfString:@"Auto ≤660 ("];
+            NSString *prefix = @"Auto ≤660";
+            if (r.location == NSNotFound) {
+                r = [_message rangeOfString:@"Auto ("];
+                prefix = @"Auto";
+            }
             if (r.location != NSNotFound) {
                 NSRange tail = NSMakeRange(r.location, _message.length - r.location);
                 NSRange end = [_message rangeOfString:@"kbps)" options:0 range:tail];
@@ -869,7 +888,7 @@ static uint64_t monotonicNowUs(void) {
                     if (onlyDigitsOrSpaces) {
                         NSRange span = NSMakeRange(r.location, NSMaxRange(end) - r.location);
                         NSString *replacement =
-                            [NSString stringWithFormat:@"Auto (%d kbps)", c.abrBitrateKbps];
+                            [NSString stringWithFormat:@"%@ (%d kbps)", prefix, c.abrBitrateKbps];
                         _message =
                             [_message stringByReplacingCharactersInRange:span
                                                               withString:replacement];

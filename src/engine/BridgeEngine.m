@@ -88,7 +88,8 @@ static NSString *codecKeyString(const a2dp_codec_vtable *vt) {
 }
 
 static void resolveQualityForCodec(const a2dp_codec_vtable *codec, int requested,
-                                   int *outQuality, BOOL *outAuto) {
+                                   int *outQuality, BOOL *outAuto, BOOL *outCapBelowHQ) {
+    if (outCapBelowHQ) *outCapBelowHQ = NO;
     if (codec != &a2dp_codec_ldac && codec->step_quality != NULL) {
         // External auto-ABR codecs do not use LDAC's tier index (0/1/2/4).
         *outAuto = YES;
@@ -96,6 +97,11 @@ static void resolveQualityForCodec(const a2dp_codec_vtable *codec, int requested
     } else if (requested == BRIDGE_QUALITY_AUTO && codec->step_quality != NULL) {
         *outAuto = YES;
         *outQuality = 1; // SQ initial tier
+    } else if (requested == BRIDGE_QUALITY_AUTO_CAP_660 && codec == &a2dp_codec_ldac &&
+               codec->step_quality != NULL) {
+        *outAuto = YES;
+        *outQuality = 1; // SQ initial tier
+        if (outCapBelowHQ) *outCapBelowHQ = YES;
     } else if (requested == BRIDGE_QUALITY_EXP_798 && codec->step_quality != NULL) {
         *outAuto = NO;
         *outQuality = BRIDGE_QUALITY_EXP_798;
@@ -139,6 +145,7 @@ static void resolveQualityForCodec(const a2dp_codec_vtable *codec, int requested
     int _rate;
     int _quality;
     BOOL _autoQuality;
+    BOOL _abrCapBelowHQ;
     dispatch_source_t _abrTimer;
     int _lastReportedAbrKbps;
     atomic_bool _abrActive;
@@ -280,9 +287,11 @@ static void resolveQualityForCodec(const a2dp_codec_vtable *codec, int requested
         self->_usedFallbackFrom = nil;
         int resolvedQuality = 0;
         BOOL resolvedAuto = NO;
-        resolveQualityForCodec(codec, quality, &resolvedQuality, &resolvedAuto);
+        BOOL resolvedCapBelowHQ = NO;
+        resolveQualityForCodec(codec, quality, &resolvedQuality, &resolvedAuto, &resolvedCapBelowHQ);
         self->_quality = resolvedQuality;
         self->_autoQuality = resolvedAuto;
+        self->_abrCapBelowHQ = resolvedCapBelowHQ;
         self->_rate = sampleRate;
         [self report:BridgeStateConnecting message:@"Connecting…"];
         NSError *err;
@@ -298,8 +307,9 @@ static void resolveQualityForCodec(const a2dp_codec_vtable *codec, int requested
         if (self->_autoQuality) {
             int kbps = atomic_load_explicit(&self->_abrBitrateKbps, memory_order_relaxed);
             [self report:BridgeStateStreaming
-                 message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · Auto (%d kbps)%@",
-                                                    self->_codec->name, self->_rate / 1000.0, kbps, suffix]];
+                 message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · %@ (%d kbps)%@",
+                                                    self->_codec->name, self->_rate / 1000.0,
+                                                    [self abrModeLabel], kbps, suffix]];
         } else if (self->_codec == &a2dp_codec_ldac && self->_codec->step_quality != NULL) {
             [self report:BridgeStateStreaming
                  message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · %@%@", self->_codec->name,
@@ -490,7 +500,8 @@ static void resolveQualityForCodec(const a2dp_codec_vtable *codec, int requested
                     int fbRate = (cand == &a2dp_codec_ldac) ? _rate : 48000;
                     int fbQuality = 0;
                     BOOL fbAuto = NO;
-                    resolveQualityForCodec(cand, _quality, &fbQuality, &fbAuto);
+                    BOOL fbCapBelowHQ = NO;
+                    resolveQualityForCodec(cand, _quality, &fbQuality, &fbAuto, &fbCapBelowHQ);
                     if (fbRate != _rate && ![AudioDevices setNominalRate:fbRate of:builtIn]) {
                         NSLog(@"btbridge: failed to set built-in rate to %d Hz for fallback %s, skipping",
                               fbRate, cand->name ?: "");
@@ -503,6 +514,7 @@ static void resolveQualityForCodec(const a2dp_codec_vtable *codec, int requested
                         _rate = fbRate;
                         _quality = fbQuality;
                         _autoQuality = fbAuto;
+                        _abrCapBelowHQ = fbCapBelowHQ;
                         _framesPerCall = cand->frames_per_call;
                         _maxPacket = cand->max_packet;
                         started = YES;
@@ -712,6 +724,10 @@ static void *encoderMain(void *arg) {
     return NULL;
 }
 
+- (NSString *)abrModeLabel {
+    return _abrCapBelowHQ ? @"Auto ≤660" : @"Auto";
+}
+
 - (void)startABRTimer {
     [self stopABRTimer];
     __weak BridgeEngine *weakSelf = self;
@@ -729,9 +745,10 @@ static void *encoderMain(void *arg) {
         if (kbps > 0 && kbps != strongSelf->_lastReportedAbrKbps) {
             strongSelf->_lastReportedAbrKbps = kbps;
             [strongSelf report:BridgeStateStreaming
-                       message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · Auto (%d kbps)",
+                       message:[NSString stringWithFormat:@"Streaming %s %.1f kHz · %@ (%d kbps)",
                                                           strongSelf->_codec->name,
-                                                          strongSelf->_rate / 1000.0, kbps]];
+                                                          strongSelf->_rate / 1000.0,
+                                                          [strongSelf abrModeLabel], kbps]];
         }
     });
     dispatch_resume(_abrTimer);
@@ -826,7 +843,10 @@ static inline int queryCallFrames(int (*framesForNext)(a2dp_codec *), a2dp_codec
         &_worstStallUs,   &_splits,          &_recaps,
     };
     ldac_abr_state abr;
-    if (_autoQuality) ldac_abr_init(&abr);
+    if (_autoQuality) {
+        ldac_abr_init(&abr);
+        if (_abrCapBelowHQ) abr.blocked_tier = LDAC_ABR_TIER_HQ;
+    }
     // Latched on an unrecoverable step_quality failure (encoder tier unmappable): blocks new
     // upgrade attempts for the rest of the session while downgrades stay allowed (spec 015 F-2).
     BOOL abrUpgradeBlocked = NO;
@@ -1635,6 +1655,7 @@ static void onAvrcpFrame(void *ctx, const avrcp_msg *msg, const uint8_t *raw, si
     atomic_store(&_avrcpOffCode, AVRCP_OFF_IDLE);
     atomic_store(&_avrcpVol, 0);
     _autoQuality = NO;
+    _abrCapBelowHQ = NO;
     _lastReportedAbrKbps = 0;
     atomic_store_explicit(&_abrActive, false, memory_order_relaxed);
     atomic_store_explicit(&_abrBitrateKbps, 0, memory_order_relaxed);
