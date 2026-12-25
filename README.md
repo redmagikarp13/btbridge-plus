@@ -1,5 +1,14 @@
 # BTBridge+
 
+> **Status: migrated to [Blue Bloom](https://github.com/bluebloom-app/bluebloom)**
+>
+> Active development of this fork has stopped. For daily use on macOS, I moved to
+> **[Blue Bloom](https://github.com/bluebloom-app/bluebloom)** (MIT), which supports
+> LDAC (44.1–96 kHz), LHDC V5, aptX HD, aptX, AAC and SBC XQ out of the box, along with
+> AVRCP volume/media controls, HFP battery reporting, Wi-Fi/AWDL coexistence, ACL link
+> priority warmup, and declarative `.bbplugin` headset controls. This repository remains
+> available as-is for reference.
+
 Enhanced fork of **[BTBridge](https://github.com/br0kenpixel/mac-ldac-btbridge)** — stream your
 Mac's audio to Bluetooth headphones over **[LDAC](https://en.wikipedia.org/wiki/LDAC_(codec))** (plus
 opt-in **aptX classic** via FFmpeg), with bidirectional **AVRCP** absolute volume/mute sync,
